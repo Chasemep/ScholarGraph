@@ -11,6 +11,7 @@ from backend.core.prompts import (
     REFUSAL_MESSAGE,
     SYSTEM_GROUNDING_PROMPT,
     generate_clarifying_refusal,
+    generate_followup_suggestions,
 )
 from backend.models.paper import TextChunk
 from backend.models.rag import CitationToken
@@ -264,11 +265,17 @@ class GroundedGenerator:
         formula_mode: bool = False,
         history: Optional[List[Any]] = None,
         retrieval_query: Optional[str] = None,
+        loose_candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Generate a grounded answer and return status, answer, citations, and model_used."""
         guard_query = retrieval_query or query
         if not ranked_candidates or not _has_query_overlap(guard_query, ranked_candidates):
-            return generate_clarifying_refusal(query, history=history, ranked_candidates=ranked_candidates)
+            return generate_clarifying_refusal(
+                query,
+                history=history,
+                ranked_candidates=ranked_candidates,
+                loose_candidates=loose_candidates,
+            )
 
         valid_candidates = [
             c
@@ -276,7 +283,12 @@ class GroundedGenerator:
             if float(c.get("relevance_score", 0.0)) >= settings.min_relevance_threshold
         ]
         if not valid_candidates:
-            return generate_clarifying_refusal(query, history=history, ranked_candidates=ranked_candidates)
+            return generate_clarifying_refusal(
+                query,
+                history=history,
+                ranked_candidates=ranked_candidates,
+                loose_candidates=loose_candidates,
+            )
 
         citations = build_citation_tokens(valid_candidates)
         if api_key_override and api_key_override.strip() == "LOCAL_FALLBACK":
@@ -357,11 +369,18 @@ class GroundedGenerator:
                 if is_refusal:
                     top_score = float(valid_candidates[0].get("relevance_score", 0.0)) if valid_candidates else 0.0
                     if top_score < (settings.min_relevance_threshold + 0.25):
-                        clarification = generate_clarifying_refusal(query, history=history, ranked_candidates=valid_candidates)
+                        clarification = generate_clarifying_refusal(
+                            query,
+                            history=history,
+                            ranked_candidates=valid_candidates,
+                            loose_candidates=loose_candidates,
+                        )
                         clarification["model_used"] = used_model_name
-                        # If Gemini provided a helpful partial explanation alongside the refusal, prepend it
-                        if len(llm_text.strip()) > 100:
-                            clarification["answer"] = f"{llm_text.strip()}\n\n---\n**Suggested follow-ups / clarifications:**\n" + "\n".join(f"• *{s}*" for s in clarification["suggested_followups"])
+                        # If Gemini provided a helpful partial explanation alongside the refusal, keep it clean without duplicating chips
+                        if len(llm_text.strip()) > 100 and "insufficient evidence" not in llm_lower[:90]:
+                            clarification["answer"] = (
+                                f"{llm_text.strip()}\n\nTry one of the grounded follow-up questions below:"
+                            )
                         return clarification
                     # Strong evidence present in valid candidates; proceed to extractive synthesis fallback
                 valid_paper_ids = {c.paper_id for c in citations}
@@ -381,10 +400,19 @@ class GroundedGenerator:
                             for n in nums:
                                 cited_pairs.add((pm.group(1), n))
                     used = [c for c in citations if (c.paper_id, c.page) in cited_pairs]
+                    final_cits = used or citations
+                    followups = generate_followup_suggestions(
+                        query=query,
+                        cited_paper_ids=[c.paper_id for c in final_cits],
+                        history=history,
+                        loose_candidates=loose_candidates,
+                        limit=3,
+                    )
                     return {
                         "answer": llm_text,
                         "status": "success",
-                        "citations": used or citations,
+                        "citations": final_cits,
+                        "suggested_followups": followups,
                         "model_used": used_model_name,
                     }
             except Exception:
@@ -392,12 +420,25 @@ class GroundedGenerator:
 
         extractive_answer = extractive_fallback_synthesis(query, valid_candidates)
         if "insufficient evidence" in extractive_answer.lower() or len(extractive_answer.strip()) < 30:
-            return generate_clarifying_refusal(query, history=history, ranked_candidates=valid_candidates)
+            return generate_clarifying_refusal(
+                query,
+                history=history,
+                ranked_candidates=valid_candidates,
+                loose_candidates=loose_candidates,
+            )
 
+        followups = generate_followup_suggestions(
+            query=query,
+            cited_paper_ids=[c.paper_id for c in citations],
+            history=history,
+            loose_candidates=loose_candidates,
+            limit=3,
+        )
         return {
             "answer": extractive_answer,
             "status": "success",
             "citations": citations,
+            "suggested_followups": followups,
             "model_used": "extractive-fallback",
         }
 

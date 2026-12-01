@@ -598,7 +598,7 @@ def query_literature(request: QueryRequest) -> QueryResponse:
             answer="There are currently no documents in the corpus. Please upload PDF papers using the Document Management drawer to begin literature exploration.",
             status="insufficient_context",
             citations=[],
-            suggested_followups=["Upload PDF research papers using the Document Management drawer."],
+            suggested_followups=[],
             model_used="deterministic-guardrail",
             retrieval_latency_ms=0.0,
             synthesis_latency_ms=0.0,
@@ -671,6 +671,7 @@ def query_literature(request: QueryRequest) -> QueryResponse:
         formula_mode=is_formula,
         history=history,
         retrieval_query=retrieval_query,
+        loose_candidates=vector_hits[:12],
     )
     t_synthesis_ms = round((time.perf_counter() - t1) * 1000.0, 2)
 
