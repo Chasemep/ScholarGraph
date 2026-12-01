@@ -63,18 +63,37 @@ export function buildPaperCardSvg(nodeData, { isActive = false, isFocused = fals
   const [line1, line2] = wrapTwoLines(nodeData.label, 25)
   const authorYear = formatAuthorYear(nodeData.metadata)
 
-  const methods = (nodeData.metadata?.methods || []).slice(0, 2)
+  const sharedMethods = nodeData.metadata?.shared_methods || []
+  const uniqueMethods = nodeData.metadata?.unique_methods || []
+  const allMethods = nodeData.metadata?.methods || []
+  const isMultiGroup = (nodeData.metadata?.group_size || 1) >= 2
   const datasets = (nodeData.metadata?.datasets || []).slice(0, 1)
-  const tags = [
-    ...methods.map((m) => ({ label: m, kind: 'Method' })),
-    ...datasets.map((d) => ({ label: d, kind: 'Dataset' })),
-  ].slice(0, 2)
+
+  const tags = []
+  if (isMultiGroup && (sharedMethods.length > 0 || uniqueMethods.length > 0)) {
+    // Show 1 shared group anchor (Emerald) + 1 differentiating variant (Fuchsia) when both exist
+    if (sharedMethods.length > 0) {
+      tags.push({ label: sharedMethods[0], kind: 'SharedMethod' })
+    }
+    if (uniqueMethods.length > 0) {
+      tags.push({ label: uniqueMethods[0], kind: 'UniqueMethod' })
+    }
+    if (tags.length < 2 && sharedMethods.length > 1) {
+      tags.push({ label: sharedMethods[1], kind: 'SharedMethod' })
+    }
+    if (tags.length < 2 && uniqueMethods.length > 1) {
+      tags.push({ label: uniqueMethods[1], kind: 'UniqueMethod' })
+    }
+  } else {
+    allMethods.slice(0, 2).forEach((m) => tags.push({ label: m, kind: 'SharedMethod' }))
+  }
+  if (tags.length < 2 && datasets.length > 0) {
+    tags.push({ label: datasets[0], kind: 'Dataset' })
+  }
 
   const totalExtra = Math.max(
     0,
-    (nodeData.metadata?.methods?.length || 0) +
-      (nodeData.metadata?.datasets?.length || 0) -
-      tags.length
+    allMethods.length + (nodeData.metadata?.datasets?.length || 0) - tags.length
   )
 
   const bgFill = isActive || isFocused ? '#1e1b4b' : '#18181b'
@@ -85,14 +104,25 @@ export function buildPaperCardSvg(nodeData, { isActive = false, isFocused = fals
     .map((t) => {
       const shortTag = t.label.length > 11 ? `${t.label.slice(0, 10).trim()}…` : t.label
       const tagWidth = Math.min(72, Math.max(34, shortTag.length * 4.7 + 10))
-      if (tagX + tagWidth > 134) return ''
+      if (tagX + tagWidth > 136) return ''
       const currentX = tagX
       tagX += tagWidth + 4
 
-      const isMethod = t.kind === 'Method'
-      const pillFill = isMethod ? 'rgba(16,185,129,0.16)' : 'rgba(245,158,11,0.16)'
-      const pillStroke = isMethod ? 'rgba(52,211,153,0.45)' : 'rgba(251,191,36,0.45)'
-      const textFill = isMethod ? '#6ee7b7' : '#fcd34d'
+      let pillFill = 'rgba(245,158,11,0.16)'
+      let pillStroke = 'rgba(251,191,36,0.45)'
+      let textFill = '#fcd34d'
+
+      if (t.kind === 'SharedMethod') {
+        // Emerald: shared method uniting the group
+        pillFill = 'rgba(16,185,129,0.18)'
+        pillStroke = 'rgba(52,211,153,0.52)'
+        textFill = '#6ee7b7'
+      } else if (t.kind === 'UniqueMethod') {
+        // Fuchsia: differentiating method unique to this paper within the group
+        pillFill = 'rgba(217,70,239,0.18)'
+        pillStroke = 'rgba(232,121,249,0.55)'
+        textFill = '#f0abfc'
+      }
 
       return `
         <g transform="translate(${currentX}, 44)">

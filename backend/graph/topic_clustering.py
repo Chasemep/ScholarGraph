@@ -119,6 +119,24 @@ ACADEMIC_STOPWORDS: Set[str] = {
     "sciences",
     "mathematics",
     "mathematical",
+    "manuscript",
+    "astronomy",
+    "astrophysics",
+    "bell",
+    "labs",
+    "laboratory",
+    "google",
+    "copyright",
+    "collaboration",
+    "observatory",
+    "is",
+    "are",
+    "was",
+    "were",
+    "for",
+    "with",
+    "from",
+    "the",
 }
 
 
@@ -132,10 +150,17 @@ def _sanitize_concept_phrase(raw: str) -> Optional[str]:
     """Clean extracted method/concept strings and reject noisy section-header artifacts."""
     if not raw:
         return None
-    s = re.sub(r"\s+", " ", raw).strip(" .,;:!?()[]{}\"'")
+    s = re.sub(r"\s+", " ", raw).strip(" .,;:!?\"'")
+    # Only strip unbalanced outer brackets/parens, preserving balanced acronyms like "(LoRA)" or "(No Delay)"
+    if s.startswith("(") and s.endswith(")") and s.count("(") == 1 and s.count(")") == 1:
+        s = s[1:-1].strip()
+    elif s.startswith("(") and ")" not in s:
+        s = s[1:].strip()
+    elif s.endswith(")") and "(" not in s:
+        s = s[:-1].strip()
     # Strip leading articles
     s = re.sub(r"^(?:the|an|a)\s+", "", s, flags=re.IGNORECASE).strip()
-    if len(s) < 3 or len(s) > 42:
+    if len(s) < 3 or len(s) > 46:
         return None
     words = s.split()
     # Reject strings containing 2+ consecutive ALL-CAPS words longer than 2 chars that look like section headers
@@ -216,25 +241,123 @@ def _extract_candidate_phrases(
         if 6 <= len(clean_tm) <= 38:
             phrases[clean_tm] += 1.5
 
-    # Detect recurring broad academic themes from title + abstract so macro-categories get natural umbrella names
-    theme_patterns = [
-        (r"\btransformers?\b", "Transformers"),
-        (r"\bself[- ]attention\b", "Self-Attention"),
-        (r"\blanguage\s+models?\b", "Language Models"),
-        (r"\bpre-?train(?:ing|ed)\b", "Pre-training"),
-        (r"\bfine-?tun(?:ing|ed)\b|\badaptation\b", "Model Adaptation"),
-        (r"\bposition(?:al)?\s+(?:encoding|embedding)s?\b", "Positional Encoding"),
-        (r"\bflocking\b", "Flocking Dynamics"),
-        (r"\bconsensus\b", "Consensus Emergence"),
-        (r"\bgraph\s+neural\s+networks?\b", "Graph Neural Networks"),
-        (r"\bdiffusion\s+models?\b", "Diffusion Models"),
-        (r"\breinforcement\s+learning\b", "Reinforcement Learning"),
+    # Extract salient lowercase/mixed-case recurring technical bigrams/trigrams from abstract & opening text
+    # so macro-categories get natural domain labels without any predefined topic dictionary.
+    intro_tokens = [
+        t
+        for t in tokenize_scientific_text(intro_sample)
+        if t not in ACADEMIC_STOPWORDS and len(t) >= 3 and not t.isdigit()
     ]
-    for pat, label in theme_patterns:
-        if re.search(pat, intro_sample, flags=re.IGNORECASE):
-            phrases[label] += 4.5
+    bigram_counts: Counter[str] = Counter()
+    for i in range(len(intro_tokens) - 1):
+        a, b = intro_tokens[i], intro_tokens[i + 1]
+        if a != b and not (a in ACADEMIC_STOPWORDS or b in ACADEMIC_STOPWORDS):
+            bigram_counts[f"{a} {b}"] += 1
+    for bg, cnt in bigram_counts.most_common(6):
+        if cnt >= 2:
+            cand_bg = _sanitize_concept_phrase(_smart_title_case(bg))
+            if cand_bg and len(cand_bg) >= 6:
+                phrases[cand_bg] += min(4.5, 1.5 + 0.7 * cnt)
 
     return phrases.most_common(24)
+
+
+def _is_noisy_paper_title(title: str) -> bool:
+    """Detect malformed PDF-extracted titles (emails, preprint IDs, journal headers, attribution text)."""
+    if not title or len(title.strip()) < 4:
+        return True
+    tl = title.lower().strip()
+    if "@" in tl:
+        return True
+    if any(
+        bad in tl
+        for bad in [
+            "provided proper attribution",
+            "manuscript no.",
+            "astronomy & astrophysics",
+            "journal homepage",
+            "mit-ctp/",
+            "arxiv:",
+            "permission to",
+            "copyright",
+        ]
+    ):
+        return True
+    # Pure city/date fragment like "Innsbruck, (December, 1997)"
+    if len(re.sub(r"[^a-zA-Z]", "", re.sub(r"\([^)]*\)", "", tl))) < 10 and "," in tl:
+        return True
+    return False
+
+
+_PAPER_SEMANTIC_CACHE: Dict[Tuple[str, int, str], List[float]] = {}
+
+
+def _build_paper_semantic_vectors(
+    papers: List[PaperMetadata],
+    chunks_by_paper: Dict[str, List[TextChunk]],
+    mined_by_paper: Dict[str, Dict[str, Any]],
+) -> Dict[str, List[float]]:
+    """Compute cached 384-d dense semantic vectors for papers via the shared bi-encoder.
+
+    Falls back gracefully to an empty dict if the embedding model cannot be loaded.
+    """
+    try:
+        from backend.rag.vector_store import default_embedding_fn
+    except Exception:
+        return {}
+
+    result: Dict[str, List[float]] = {}
+    to_encode_keys: List[Tuple[str, int, str]] = []
+    to_encode_pids: List[str] = []
+    to_encode_texts: List[str] = []
+
+    for paper in papers:
+        p_chunks = chunks_by_paper.get(paper.id, [])
+        mined = mined_by_paper.get(paper.id, {})
+        key = (paper.id, len(p_chunks), paper.title or "")
+        if key in _PAPER_SEMANTIC_CACHE:
+            result[paper.id] = _PAPER_SEMANTIC_CACHE[key]
+            continue
+
+        clean_title = "" if _is_noisy_paper_title(paper.title) else _clean_paper_title(paper.title)
+        # Also leverage sanitized filename stem (e.g. '19_Polynomial_Time_Algorithms...') when title is noisy
+        stem_hint = ""
+        if paper.filepath:
+            stem = re.sub(r"^\d+_", "", paper.filepath.replace("\\", "/").split("/")[-1])
+            stem = re.sub(r"\.pdf$", "", stem, flags=re.IGNORECASE)
+            stem = re.sub(r"_arXiv_.*$", "", stem, flags=re.IGNORECASE)
+            stem = re.sub(r"[_]+", " ", stem).strip()
+            if len(stem) >= 8:
+                stem_hint = stem
+
+        methods_str = ", ".join(mined.get("methods", [])[:6])
+        abstract_str = (paper.abstract or "")[:600]
+        body_chunks = " ".join(c.text for c in p_chunks[:4])[:1200]
+        parts = [p for p in [clean_title or stem_hint, methods_str, abstract_str, body_chunks] if p]
+        doc_text = ". ".join(parts)[:1800]
+
+        to_encode_keys.append(key)
+        to_encode_pids.append(paper.id)
+        to_encode_texts.append(doc_text or paper.title or paper.id)
+
+    if to_encode_texts:
+        try:
+            vectors = default_embedding_fn(to_encode_texts)
+            for key, pid, vec in zip(to_encode_keys, to_encode_pids, vectors):
+                _PAPER_SEMANTIC_CACHE[key] = vec
+                result[pid] = vec
+        except Exception:
+            return {}
+
+    return result
+
+
+def _dense_cosine_sim(vec_a: List[float], vec_b: List[float]) -> float:
+    """Cosine similarity between two L2-normalized dense vectors."""
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    return max(0.0, min(1.0, float(dot)))
 
 
 def _smart_title_case(phrase: str) -> str:
@@ -369,6 +492,7 @@ def _choose_cluster_label(
         single_paper = papers_by_id[cluster_pids[0]]
         single_mined = mined_by_paper.get(single_paper.id, {})
         clean_t = _clean_paper_title(single_paper.title)
+        title_is_noisy = _is_noisy_paper_title(clean_t)
 
         # Clean candidate methods
         methods = [
@@ -378,7 +502,7 @@ def _choose_cluster_label(
             if m is not None
         ]
 
-        if ":" in clean_t:
+        if not title_is_noisy and ":" in clean_t:
             prefix, suffix = [p.strip() for p in clean_t.split(":", 1)]
             # Look for a canonical method that explicitly ends with (prefix), e.g., Low-Rank Adaptation (LoRA)
             for m in methods:
@@ -402,6 +526,13 @@ def _choose_cluster_label(
                 if m.lower() not in parent_label.lower():
                     return m
             return methods[0]
+
+        # If title was malformed (email, journal header, preprint code), prefer top extracted domain phrase
+        if title_is_noisy:
+            for ph, _ in phrases_by_paper.get(single_paper.id, []):
+                ph_clean = _sanitize_concept_phrase(ph)
+                if ph_clean and ph_clean.lower() not in parent_label.lower() and "@" not in ph_clean:
+                    return ph_clean
 
         words = [
             w for w in clean_t.split() if w.lower() not in ACADEMIC_STOPWORDS
@@ -463,9 +594,11 @@ def _choose_cluster_label(
         return first_title[:34]
 
     top1 = best_phrases[0][1]
-    # Combine top 2 complementary themes if concise
+    # Combine top 2 complementary themes only when candidate2 is also shared by >= 2 papers in the cluster
     if len(best_phrases) >= 2:
-        for _, candidate2 in best_phrases[1:5]:
+        for _, candidate2 in best_phrases[1:6]:
+            if phrase_doc_coverage.get(candidate2.lower(), 0) < 2:
+                continue
             t1_tokens = {w.lower().rstrip("s") for w in re.split(r"[\s&/,-]+", top1) if len(w) >= 3}
             t2_tokens = {w.lower().rstrip("s") for w in re.split(r"[\s&/,-]+", candidate2) if len(w) >= 3}
             if not t1_tokens.intersection(t2_tokens) and len(top1) + len(candidate2) <= 38:
@@ -535,22 +668,153 @@ def _extract_grounded_paper_excerpt(
     }
 
 
+def _classify_cluster_methods(
+    cluster_pids: List[str],
+    mined_by_paper: Dict[str, Dict[str, Any]],
+    papers_by_id: Optional[Dict[str, PaperMetadata]] = None,
+) -> Tuple[Dict[str, List[str]], Dict[str, List[str]], Counter[str]]:
+    """Classify each paper's methods within a group as group-shared (>=2 papers) vs paper-unique (1 paper).
+
+    Also performs zero-prior comparative baseline detection: if >=2 peers in a group differentiate
+    along a shared modifier head noun (e.g. 'Processing Delay' vs 'State-Dependent Delay'), a peer
+    lacking that modifier altogether is automatically tagged 'No <Modifier>' (e.g. 'No Delay').
+    """
+    per_paper_clean: Dict[str, List[str]] = {}
+    doc_freq: Counter[str] = Counter()
+
+    for pid in cluster_pids:
+        raw_methods = mined_by_paper.get(pid, {}).get("methods", [])
+        clean_list: List[str] = []
+        seen_lower: Set[str] = set()
+        for raw_m in raw_methods:
+            m = _sanitize_concept_phrase(raw_m)
+            if m and m.lower() not in seen_lower:
+                seen_lower.add(m.lower())
+                clean_list.append(m)
+        per_paper_clean[pid] = clean_list
+        for m in clean_list:
+            doc_freq[m] += 1
+
+    is_multi = len(cluster_pids) >= 2
+
+    # Zero-prior eponymous originator recognition:
+    # Authors never name a model after themselves in the original paper (e.g., Cucker & Smale 2007
+    # vs. citing papers calling it "Cucker-Smale Model"). If a method extracted on another paper in
+    # the same group contains the surname of an author of paper `p`, `p` also shares that method.
+    if is_multi and papers_by_id:
+        all_group_methods = [m for m, _ in doc_freq.most_common()]
+        for pid in cluster_pids:
+            p_obj = papers_by_id.get(pid)
+            if not p_obj or not p_obj.authors:
+                continue
+            surnames = [
+                a.strip().split()[-1].strip(",.").lower()
+                for a in p_obj.authors[:4]
+                if a and len(a.strip().split()[-1].strip(",.")) >= 4
+            ]
+            if not surnames:
+                continue
+            existing_lower = {m.lower() for m in per_paper_clean[pid]}
+            for gm in all_group_methods:
+                if gm.lower() in existing_lower:
+                    continue
+                gm_tokens = {t.lower() for t in re.split(r"[\s\-/'()]+", gm) if len(t) >= 4}
+                if any(sn in gm_tokens for sn in surnames):
+                    per_paper_clean[pid].append(gm)
+                    doc_freq[gm] += 1
+                    existing_lower.add(gm.lower())
+
+    # Recompute shared vs unique after eponymous originator linkage
+    shared_by_paper: Dict[str, List[str]] = {}
+    unique_by_paper: Dict[str, List[str]] = {}
+
+    for pid in cluster_pids:
+        methods = per_paper_clean[pid]
+        if is_multi:
+            shared = sorted(
+                [m for m in methods if doc_freq[m] >= 2],
+                key=lambda m: (-doc_freq[m], m),
+            )
+            unique = [m for m in methods if doc_freq[m] == 1]
+        else:
+            shared = []
+            unique = list(methods)
+        shared_by_paper[pid] = shared
+        unique_by_paper[pid] = unique
+
+    # Zero-prior comparative missing-modifier inference (e.g., if peers sharing a base model have
+    # "Processing Delay" and "State-Dependent Delay", a peer without any "* Delay" is tagged "No Delay").
+    if len(cluster_pids) >= 3:
+        generic_heads = {
+            "model", "method", "algorithm", "network", "architecture", "system",
+            "framework", "approach", "technique", "analysis", "learning", "equation",
+            "computation", "simulation", "optimization", "inference", "estimation",
+            "encoder", "decoder", "transform", "transformation", "circuit", "layer",
+            "block", "module", "kernel", "operator", "classifier", "adapter",
+            "embedding", "encoding", "prediction", "classification", "detection",
+            "mechanism", "protocol", "solver", "search", "code", "filter", "filtering",
+        }
+        head_to_papers: Dict[str, Set[str]] = {}
+        head_display: Dict[str, str] = {}
+        for pid in cluster_pids:
+            for um in unique_by_paper[pid]:
+                parts = um.split()
+                if len(parts) < 2:
+                    continue
+                head_raw = parts[-1].strip(".,;:")
+                head_key = head_raw.lower()
+                if len(head_key) < 4 or head_key in generic_heads or head_key in ACADEMIC_STOPWORDS:
+                    continue
+                head_to_papers.setdefault(head_key, set()).add(pid)
+                head_display.setdefault(head_key, head_raw.capitalize())
+
+        min_peers_for_contrast = max(2, math.ceil(len(cluster_pids) * 0.45))
+        for head_key, pids_with_head in head_to_papers.items():
+            if len(pids_with_head) < min_peers_for_contrast or len(pids_with_head) == len(cluster_pids):
+                continue
+            for pid in cluster_pids:
+                if pid in pids_with_head:
+                    continue
+                # Require that this paper shares at least one common base method with the contrasting peers
+                if not shared_by_paper.get(pid):
+                    continue
+                all_p_methods_lower = " ".join(per_paper_clean.get(pid, [])).lower()
+                if head_key in all_p_methods_lower:
+                    continue
+                if papers_by_id and pid in papers_by_id:
+                    p_obj = papers_by_id[pid]
+                    lead_text = f"{p_obj.title or ''} {p_obj.abstract or ''}".lower()
+                    if re.search(rf"\b{re.escape(head_key)}s?\b", lead_text):
+                        continue
+                inferred_label = f"No {head_display[head_key]}"
+                if inferred_label not in unique_by_paper[pid]:
+                    unique_by_paper[pid].insert(0, inferred_label)
+
+    return shared_by_paper, unique_by_paper, doc_freq
+
+
 def _build_cluster_topic_summary(
     cluster_pids: List[str],
     papers_by_id: Dict[str, PaperMetadata],
     chunks_by_paper: Dict[str, List[TextChunk]],
     mined_by_paper: Dict[str, Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Build a strictly paper-grounded topic explanation and chronological paper breakdown for a Category or Subcategory."""
+    """Build a strictly paper-grounded topic explanation and shared/differentiating method breakdown."""
     sorted_pids = sorted(
         cluster_pids,
         key=lambda pid: (papers_by_id[pid].year or 9999, papers_by_id[pid].title or ""),
     )
 
+    shared_by_paper, unique_by_paper, method_doc_freq = _classify_cluster_methods(
+        sorted_pids, mined_by_paper, papers_by_id=papers_by_id
+    )
+    cluster_size = len(sorted_pids)
+
     paper_excerpts: List[Dict[str, Any]] = []
     overview_parts: List[str] = []
     methods_counter: Counter[str] = Counter()
     datasets_counter: Counter[str] = Counter()
+    differentiating_methods: List[Dict[str, Any]] = []
 
     for pid in sorted_pids:
         paper = papers_by_id[pid]
@@ -558,20 +822,28 @@ def _build_cluster_topic_summary(
         mined = mined_by_paper.get(pid, {})
 
         ex_info = _extract_grounded_paper_excerpt(paper, p_chunks)
-        clean_methods = [
-            m
-            for raw_m in mined.get("methods", [])
-            for m in [_sanitize_concept_phrase(raw_m)]
-            if m is not None
-        ]
+        p_shared = shared_by_paper.get(pid, [])
+        p_unique = unique_by_paper.get(pid, [])
+        clean_methods = p_shared + p_unique
         clean_datasets = list(dict.fromkeys(mined.get("datasets", [])))
 
-        ex_info["methods"] = clean_methods[:5]
+        ex_info["methods"] = clean_methods[:6]
+        ex_info["shared_methods"] = p_shared[:5]
+        ex_info["unique_methods"] = p_unique[:5]
         ex_info["datasets"] = clean_datasets[:4]
         paper_excerpts.append(ex_info)
 
         for m in clean_methods:
             methods_counter[m] += 1
+        for m in p_unique[:4]:
+            differentiating_methods.append(
+                {
+                    "name": m,
+                    "paper_id": paper.id,
+                    "paper_title": ex_info["paper_title"],
+                    "year": paper.year,
+                }
+            )
         for d in clean_datasets:
             datasets_counter[d] += 1
 
@@ -581,9 +853,17 @@ def _build_cluster_topic_summary(
         year_tag = f" ({paper.year})" if paper.year else ""
         overview_parts.append(f"• {ex_info['paper_title']}{year_tag}: \"{lead_sent}\"")
 
+    shared_methods_summary = [
+        {"name": m, "count": cnt, "total": cluster_size}
+        for m, cnt in method_doc_freq.most_common(8)
+        if cluster_size >= 2 and cnt >= 2
+    ]
+
     return {
         "overview": "\n\n".join(overview_parts),
         "methods": [m for m, _ in methods_counter.most_common(8)],
+        "shared_methods": shared_methods_summary,
+        "differentiating_methods": differentiating_methods[:14],
         "datasets": [d for d, _ in datasets_counter.most_common(6)],
         "papers": paper_excerpts,
     }
@@ -607,6 +887,8 @@ def compute_paper_hierarchy(
     paper_ids = [p.id for p in papers]
 
     tfidf_vecs = _build_paper_tfidf_vectors(papers, chunks_by_paper, mined_by_paper)
+    semantic_vecs = _build_paper_semantic_vectors(papers, chunks_by_paper, mined_by_paper)
+    has_semantic = len(semantic_vecs) == len(papers) and len(papers) > 0
     phrases_by_paper = {
         p.id: _extract_candidate_phrases(
             p, chunks_by_paper.get(p.id, []), mined_by_paper.get(p.id, {})
@@ -614,10 +896,11 @@ def compute_paper_hierarchy(
         for p in papers
     }
 
-    # Build undirected citation adjacency set and shared-reference set
+    # Build undirected citation adjacency set, shared-reference set, and eponymous author->method links
     direct_citations: Set[Tuple[str, str]] = set()
     cited_by_map: Dict[str, Set[str]] = {p.id: set() for p in papers}
     cites_map: Dict[str, Set[str]] = {p.id: set() for p in papers}
+    author_surnames_by_paper: Dict[str, Set[str]] = {}
 
     for p in papers:
         mined = mined_by_paper.get(p.id, {})
@@ -627,10 +910,36 @@ def compute_paper_hierarchy(
                 direct_citations.add(pair)
                 cites_map[p.id].add(target_id)
                 cited_by_map[target_id].add(p.id)
+        author_surnames_by_paper[p.id] = {
+            a.strip().split()[-1].strip(",.").lower()
+            for a in (p.authors or [])[:4]
+            if a and len(a.strip().split()[-1].strip(",.")) >= 4
+        }
 
-    # Compute pairwise hybrid affinity (content + entities + citations)
+    # Detect eponymous links: if paper B's extracted methods contain an author surname from paper A
+    # (e.g. "Cucker-Smale Model" referencing Cucker & Smale 2007), treat them as directly linked.
+    eponymous_links: Set[Tuple[str, str]] = set()
+    for p_origin in papers:
+        surnames = author_surnames_by_paper.get(p_origin.id, set())
+        if not surnames:
+            continue
+        for p_follow in papers:
+            if p_follow.id == p_origin.id:
+                continue
+            follow_method_tokens = {
+                t.lower()
+                for m in mined_by_paper.get(p_follow.id, {}).get("methods", [])
+                for t in re.split(r"[\s\-/'()]+", m)
+                if len(t) >= 4
+            }
+            if surnames.intersection(follow_method_tokens):
+                pair = (p_origin.id, p_follow.id) if p_origin.id < p_follow.id else (p_follow.id, p_origin.id)
+                eponymous_links.add(pair)
+
+    # Compute pairwise hybrid affinity (semantic embeddings + TF-IDF + entities + citations)
     macro_affinity: Dict[Tuple[str, str], float] = {}
     sub_affinity: Dict[Tuple[str, str], float] = {}
+    semantic_pair_sim: Dict[Tuple[str, str], float] = {}
 
     for i in range(len(paper_ids)):
         for j in range(i + 1, len(paper_ids)):
@@ -639,6 +948,12 @@ def compute_paper_hierarchy(
             key = (u, v) if u < v else (v, u)
 
             content_sim = _cosine_sim(tfidf_vecs[u], tfidf_vecs[v])
+            sem_sim = (
+                _dense_cosine_sim(semantic_vecs[u], semantic_vecs[v])
+                if has_semantic
+                else 0.0
+            )
+            semantic_pair_sim[key] = sem_sim
 
             methods_u = set(mined_by_paper.get(u, {}).get("methods", []))
             methods_v = set(mined_by_paper.get(v, {}).get("methods", []))
@@ -656,8 +971,10 @@ def compute_paper_hierarchy(
             )
             if shared_methods >= 1:
                 entity_sim = max(entity_sim, 0.35)
+            if key in eponymous_links:
+                entity_sim = max(entity_sim, 0.55)
 
-            has_direct_cite = 1.0 if key in direct_citations else 0.0
+            has_direct_cite = 1.0 if (key in direct_citations or key in eponymous_links) else 0.0
             co_citation_overlap = len(
                 cites_map[u].intersection(cites_map[v])
             ) + len(cited_by_map[u].intersection(cited_by_map[v]))
@@ -666,32 +983,79 @@ def compute_paper_hierarchy(
                 0.55 if co_citation_overlap >= 1 else 0.0,
             )
 
-            # If a paper cites another paper ONLY in passing and has near-zero content/entity overlap,
-            # dampen citation weight so unrelated papers aren't forced into the same group.
-            if content_sim < 0.06 and entity_sim == 0.0:
-                effective_cite_sim = cite_sim * 0.25
-            else:
-                effective_cite_sim = cite_sim
+            if has_semantic:
+                # Guard against spurious single-entity collisions across unrelated domains
+                effective_entity_sim = entity_sim * 0.20 if (sem_sim < 0.24 and content_sim < 0.08) else entity_sim
+                effective_cite_sim = cite_sim * 0.25 if (sem_sim < 0.24 and content_sim < 0.06 and effective_entity_sim < 0.15) else cite_sim
 
-            combined_macro = (
-                0.50 * content_sim
-                + 0.30 * entity_sim
-                + 0.20 * effective_cite_sim
-            )
-            # Sub-clustering emphasizes specific content and fine-grained method differences
-            combined_sub = (
-                0.65 * content_sim
-                + 0.25 * entity_sim
-                + 0.10 * effective_cite_sim
-            )
+                combined_macro = (
+                    0.55 * sem_sim
+                    + 0.20 * content_sim
+                    + 0.15 * effective_entity_sim
+                    + 0.10 * effective_cite_sim
+                )
+                combined_sub = (
+                    0.45 * sem_sim
+                    + 0.30 * content_sim
+                    + 0.18 * effective_entity_sim
+                    + 0.07 * effective_cite_sim
+                )
+            else:
+                if content_sim < 0.06 and entity_sim == 0.0:
+                    effective_cite_sim = cite_sim * 0.25
+                else:
+                    effective_cite_sim = cite_sim
+
+                combined_macro = (
+                    0.50 * content_sim
+                    + 0.30 * entity_sim
+                    + 0.20 * effective_cite_sim
+                )
+                combined_sub = (
+                    0.65 * content_sim
+                    + 0.25 * entity_sim
+                    + 0.10 * effective_cite_sim
+                )
 
             macro_affinity[key] = combined_macro
             sub_affinity[key] = combined_sub
 
     # Level 1: Macro-Categories (broad domain groups)
+    macro_threshold = 0.24 if has_semantic else 0.14
     macro_clusters = _agglomerative_cluster(
-        paper_ids, macro_affinity, threshold=0.14
+        paper_ids, macro_affinity, threshold=macro_threshold
     )
+
+    # Gentle singleton rescue: if a paper ended up alone only because of sparse metadata/title noise
+    # yet shares clear semantic affinity with an existing multi-paper domain cluster, attach it.
+    if has_semantic and len(macro_clusters) > 1:
+        multi_macro = [c for c in macro_clusters if len(c) >= 2]
+        single_macro = [c for c in macro_clusters if len(c) == 1]
+        if multi_macro and single_macro:
+            rescued_singletons: List[List[str]] = []
+            for s_cl in single_macro:
+                spid = s_cl[0]
+                best_idx = -1
+                best_avg_aff = -1.0
+                best_avg_sem = -1.0
+                for idx_m, m_cl in enumerate(multi_macro):
+                    avg_aff = sum(
+                        macro_affinity.get((spid, op) if spid < op else (op, spid), 0.0)
+                        for op in m_cl
+                    ) / len(m_cl)
+                    avg_sem = sum(
+                        semantic_pair_sim.get((spid, op) if spid < op else (op, spid), 0.0)
+                        for op in m_cl
+                    ) / len(m_cl)
+                    if avg_aff > best_avg_aff:
+                        best_avg_aff = avg_aff
+                        best_avg_sem = avg_sem
+                        best_idx = idx_m
+                if best_idx >= 0 and (best_avg_aff >= 0.19 or best_avg_sem >= 0.33):
+                    multi_macro[best_idx].append(spid)
+                else:
+                    rescued_singletons.append(s_cl)
+            macro_clusters = multi_macro + rescued_singletons
 
     # Sort macro-clusters by size descending, then by earliest publication year
     macro_clusters.sort(
@@ -719,6 +1083,9 @@ def compute_paper_hierarchy(
             papers_by_id,
             chunks_by_paper,
             mined_by_paper,
+        )
+        group_shared_map, group_unique_map, _ = _classify_cluster_methods(
+            m_cluster, mined_by_paper, papers_by_id=papers_by_id
         )
 
         subgroups_out: List[Dict[str, Any]] = []
@@ -854,6 +1221,9 @@ def compute_paper_hierarchy(
                             "subgroup_id": subgroup_id,
                             "subgroup_label": sub_label,
                             "subgroup_details": sub_details,
+                            "shared_methods": group_shared_map.get(pid, []),
+                            "unique_methods": group_unique_map.get(pid, []),
+                            "group_size": len(m_cluster),
                         }
 
         if not subgroups_out:
@@ -865,6 +1235,9 @@ def compute_paper_hierarchy(
                     "subgroup_id": None,
                     "subgroup_label": None,
                     "subgroup_details": None,
+                    "shared_methods": group_shared_map.get(pid, []),
+                    "unique_methods": group_unique_map.get(pid, []),
+                    "group_size": len(m_cluster),
                 }
 
         groups_out.append(

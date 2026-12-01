@@ -83,13 +83,15 @@ def extract_seed_chunks_from_pdf(paper_spec: dict, pdf_path: Path) -> tuple[List
                 if len(text_str) < 45:
                     return
 
-                x0 = max(0.0, min(float(w["x0"]) for w in block_words) / page_w)
-                y0 = max(0.0, min(float(w["top"]) for w in block_words) / page_h)
+                x0 = min(0.98, max(0.0, min(float(w["x0"]) for w in block_words) / page_w))
+                y0 = min(0.98, max(0.0, min(float(w["top"]) for w in block_words) / page_h))
                 x1 = min(1.0, max(float(w["x1"]) for w in block_words) / page_w)
                 y1 = min(1.0, max(float(w["bottom"]) for w in block_words) / page_h)
 
-                width = max(0.05, min(1.0 - x0, x1 - x0))
-                height = max(0.02, min(1.0 - y0, y1 - y0))
+                x0_val = round(x0, 4)
+                y0_val = round(y0, 4)
+                width_val = max(0.02, min(round(1.0 - x0_val, 4), round(max(0.02, x1 - x0), 4)))
+                height_val = max(0.02, min(round(1.0 - y0_val, 4), round(max(0.02, y1 - y0), 4)))
 
                 chunks.append(
                     TextChunk(
@@ -100,10 +102,10 @@ def extract_seed_chunks_from_pdf(paper_spec: dict, pdf_path: Path) -> tuple[List
                         page_number=page_num,
                         bbox=BoundingBox(
                             page=page_num,
-                            x=round(x0, 4),
-                            y=round(y0, 4),
-                            width=round(width, 4),
-                            height=round(height, 4),
+                            x=x0_val,
+                            y=y0_val,
+                            width=width_val,
+                            height=height_val,
                         ),
                         text=text_str,
                         token_count=max(1, len(text_str.split())),
@@ -243,6 +245,12 @@ def delete_document(paper_id: str) -> dict:
     paper = db.get_paper(paper_id)
     if not paper:
         raise HTTPException(status_code=404, detail=f"Paper with ID '{paper_id}' not found.")
+
+    if paper.filepath:
+        try:
+            file_store.delete_pdf(paper.filepath)
+        except Exception:
+            pass
 
     db.delete_paper(paper_id)
     vector_store.delete_paper_chunks(paper_id)

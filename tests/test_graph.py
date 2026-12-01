@@ -187,3 +187,129 @@ def test_graph_api_endpoints_end_to_end():
     assert len(active_nodes) >= 2
     assert len(dimmed_nodes) >= 5
 
+
+def test_cucker_smale_grouping_and_shared_vs_differentiating_methods():
+    """Verify zero-prior extraction groups both real (Cucker-Smale) and undocumented domains with Emerald/Fuchsia method roles."""
+    from backend.graph.topic_clustering import _is_noisy_paper_title, _sanitize_concept_phrase
+
+    assert _sanitize_concept_phrase("Undelayed (No Delay)") == "Undelayed (No Delay)"
+    assert _is_noisy_paper_title("lkgrover@bell-labs.com (1994)") is True
+    assert _is_noisy_paper_title("Attention Is All You Need") is False
+
+    # 1. Real domain (Cucker-Smale: originator + processing delay + state-dependent delay)
+    p_orig = PaperMetadata(
+        id="paper_cs_orig",
+        title="On the Mathematics of Emergence",
+        authors=["Felipe Cucker", "Steve Smale"],
+        year=2007,
+        abstract="We prove convergence to consensus in a population of autonomous agents using the graph Laplacian.",
+        filepath="data/papers/cs_orig.pdf",
+        total_pages=10,
+    )
+    p_delay = PaperMetadata(
+        id="paper_cs_delay",
+        title="Flocking of the Cucker-Smale Model with Processing Delay",
+        authors=["Y. Liu", "J. Wu"],
+        year=2014,
+        abstract="We analyze the Cucker-Smale model with processing delay in pairwise velocity coupling.",
+        filepath="data/papers/cs_delay.pdf",
+        total_pages=10,
+    )
+    p_state = PaperMetadata(
+        id="paper_cs_state",
+        title="Self-Organized Dynamics with Finite Speed of Propagation",
+        authors=["A. Researcher"],
+        year=2020,
+        abstract="We extend the Cucker-Smale model with state-dependent delay arising from finite speed of propagation.",
+        filepath="data/papers/cs_state.pdf",
+        total_pages=10,
+    )
+    # 2. Completely undocumented fictional domain (proves zero predefined method lexicon)
+    p_z1 = PaperMetadata(
+        id="paper_zephyr_base",
+        title="Zephyr Lattice Confinement for Plasma Equilibrium",
+        authors=["A. Vega"],
+        year=2024,
+        abstract="We propose Zephyr Lattice Confinement to stabilize high-energy plasma equilibrium.",
+        filepath="data/papers/z1.pdf",
+        total_pages=8,
+    )
+    p_z2 = PaperMetadata(
+        id="paper_zephyr_helical",
+        title="Zephyr Lattice Confinement with Helical Magnetic Damping",
+        authors=["B. Orion"],
+        year=2025,
+        abstract="We extend Zephyr Lattice Confinement with helical magnetic damping to suppress edge instabilities.",
+        filepath="data/papers/z2.pdf",
+        total_pages=8,
+    )
+    p_z3 = PaperMetadata(
+        id="paper_zephyr_thermal",
+        title="Zephyr Lattice Confinement with Adaptive Thermal Damping",
+        authors=["C. Lyra"],
+        year=2026,
+        abstract="We apply Zephyr Lattice Confinement with adaptive thermal damping for long-duration reactor stability.",
+        filepath="data/papers/z3.pdf",
+        total_pages=8,
+    )
+
+    papers = [p_orig, p_delay, p_state, p_z1, p_z2, p_z3]
+    chunks_by_paper = {
+        p.id: [
+            TextChunk(
+                id=f"{p.id}_c0",
+                paper_id=p.id,
+                paper_title=p.title,
+                section="Abstract",
+                page_number=1,
+                bbox=BoundingBox(page=1, x=0.1, y=0.1, width=0.8, height=0.2),
+                text=p.abstract or p.title,
+                token_count=len((p.abstract or p.title).split()),
+            )
+        ]
+        for p in papers
+    }
+
+    builder = KnowledgeGraphBuilder()
+    g = builder.build_graph(papers, chunks_by_paper)
+
+    # All 3 Cucker-Smale papers share one macro-group; all 3 Zephyr papers share another distinct group
+    cs_groups = {g.nodes[f"node_{p.id}"]["metadata"]["group_id"] for p in (p_orig, p_delay, p_state)}
+    z_groups = {g.nodes[f"node_{p.id}"]["metadata"]["group_id"] for p in (p_z1, p_z2, p_z3)}
+    assert len(cs_groups) == 1
+    assert len(z_groups) == 1
+    assert cs_groups != z_groups
+
+    # Shared vs differentiating methods on Cucker-Smale (originator gets eponymous Cucker-Smale Model + No Delay)
+    orig_meta = g.nodes["node_paper_cs_orig"]["metadata"]
+    delay_meta = g.nodes["node_paper_cs_delay"]["metadata"]
+    state_meta = g.nodes["node_paper_cs_state"]["metadata"]
+
+    assert "Cucker-Smale Model" in orig_meta["shared_methods"]
+    assert "Cucker-Smale Model" in delay_meta["shared_methods"]
+    assert "Cucker-Smale Model" in state_meta["shared_methods"]
+    assert "No Delay" in orig_meta["unique_methods"]
+    assert "Processing Delay" in delay_meta["unique_methods"]
+    assert "State-Dependent Delay" in state_meta["unique_methods"]
+
+    # Shared vs differentiating methods on completely undocumented Zephyr Lattice Confinement domain
+    z1_meta = g.nodes["node_paper_zephyr_base"]["metadata"]
+    z2_meta = g.nodes["node_paper_zephyr_helical"]["metadata"]
+    z3_meta = g.nodes["node_paper_zephyr_thermal"]["metadata"]
+
+    assert "Zephyr Lattice Confinement" in z1_meta["shared_methods"]
+    assert "Zephyr Lattice Confinement" in z2_meta["shared_methods"]
+    assert "Zephyr Lattice Confinement" in z3_meta["shared_methods"]
+    assert "No Damping" in z1_meta["unique_methods"]
+    assert "Helical Magnetic Damping" in z2_meta["unique_methods"]
+    assert "Adaptive Thermal Damping" in z3_meta["unique_methods"]
+
+    # Shared method nodes use Emerald (#34D399) while differentiating method nodes use Fuchsia (#E879F9)
+    assert g.nodes["node_method_cucker_smale_model"]["color"] == "#34D399"
+    assert g.nodes["node_method_zephyr_lattice_confinement"]["color"] == "#34D399"
+    assert g.nodes["node_method_state_dependent_delay"]["color"] == "#E879F9"
+    assert g.nodes["node_method_processing_delay"]["color"] == "#E879F9"
+    assert g.nodes["node_method_helical_magnetic_damping"]["color"] == "#E879F9"
+    assert g.nodes["node_method_adaptive_thermal_damping"]["color"] == "#E879F9"
+
+

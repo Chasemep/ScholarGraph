@@ -166,12 +166,13 @@ def test_upload_endpoint_end_to_end_and_error_handling(api_client: TestClient):
     assert all_tasks_res.status_code == 200
     assert any(t["task_id"] == task_id for t in all_tasks_res.json())
 
-    # Clean up uploaded test paper from database and storage
-    try:
-        del_res = api_client.delete(f"/api/documents/{ingested_paper_id}")
-        assert del_res.status_code == 200
-    except Exception:
-        pass
+    # Clean up uploaded test paper from database and verify PDF is removed from disk
+    from backend.storage.file_store import file_store
+    stored_test_pdf = file_store.base_dir / "custom_upload_test.pdf"
+    assert stored_test_pdf.exists()
+    del_res = api_client.delete(f"/api/documents/{ingested_paper_id}")
+    assert del_res.status_code == 200
+    assert not stored_test_pdf.exists()
 
     # 4. Edge Case: Non-PDF upload rejected with 400 Bad Request
     bad_res = api_client.post(

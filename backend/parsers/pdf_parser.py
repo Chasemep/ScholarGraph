@@ -5,6 +5,7 @@ and computes normalized paragraph bounding-box coordinates [page, x, y, width, h
 """
 
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,9 +13,172 @@ from typing import Any, Dict, List, Optional, Tuple
 import pdfplumber
 import pypdf
 
+try:
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as pdfium_c
+except Exception:  # pragma: no cover - fallback when pypdfium2 is unavailable
+    pdfium = None  # type: ignore[assignment]
+    pdfium_c = None  # type: ignore[assignment]
+
 from backend.models.paper import BoundingBox, PaperMetadata, TextChunk
 from backend.parsers.text_cleaner import categorize_section_heading, clean_scientific_text
 from backend.storage.file_store import file_store
+
+# PDFium C++ internals are not thread-safe across concurrent threads in the same process.
+_PDFIUM_LOCK = threading.Lock()
+
+
+def _extract_words_from_pdfium_page(page: Any) -> Tuple[float, float, List[Dict[str, Any]]]:
+    """Extract word-level bounding boxes from a PDFium page without parsing vector graphics.
+
+    PDFs with dense vectorized plots (e.g. cosmology/MCMC figures) can contain hundreds of
+    thousands of curve/path objects that stall pure-Python pdfminer/pdfplumber parsers for
+    minutes per page. PDFium extracts character Unicode codepoints and font boxes in C++
+    while skipping vector drawing instructions completely.
+    """
+    page_w, page_h = page.get_size()
+    page_w = float(page_w or 612.0)
+    page_h = float(page_h or 792.0)
+    origin_x, origin_y = 0.0, 0.0
+    try:
+        bx0, by0, bx1, by1 = page.get_bbox()
+        box_w = float(bx1 - bx0)
+        box_h = float(by1 - by0)
+        if box_w > 0 and box_h > 0:
+            origin_x = float(bx0)
+            origin_y = float(by0)
+            page_w, page_h = box_w, box_h
+    except Exception:
+        pass
+
+    tp = page.get_textpage()
+    try:
+        n_chars = tp.count_chars()
+        if n_chars <= 0:
+            return page_w, page_h, []
+
+        raw_tp = tp.raw
+        get_unicode = pdfium_c.FPDFText_GetUnicode
+        get_charbox = tp.get_charbox
+
+        words: List[Dict[str, Any]] = []
+        buf_chars: List[str] = []
+        min_x0 = float("inf")
+        max_x1 = float("-inf")
+        min_top = float("inf")
+        max_bottom = float("-inf")
+        prev_x1: Optional[float] = None
+        prev_y_mid: Optional[float] = None
+
+        def _flush_word() -> None:
+            nonlocal buf_chars, min_x0, max_x1, min_top, max_bottom
+            if buf_chars and min_x0 != float("inf"):
+                words.append(
+                    {
+                        "text": "".join(buf_chars),
+                        "x0": min_x0,
+                        "x1": max_x1,
+                        "top": min_top,
+                        "bottom": max_bottom,
+                    }
+                )
+            buf_chars = []
+            min_x0 = float("inf")
+            max_x1 = float("-inf")
+            min_top = float("inf")
+            max_bottom = float("-inf")
+
+        for ci in range(n_chars):
+            code = get_unicode(raw_tp, ci)
+            if code == 0:
+                continue
+            ch = chr(code)
+            if ch.isspace() or code in (0x00A0, 0xFFFE, 0xFFFF):
+                _flush_word()
+                prev_x1 = None
+                prev_y_mid = None
+                continue
+
+            try:
+                l, b, r, t = get_charbox(ci, loose=True)
+            except Exception:
+                continue
+
+            if r <= l and t <= b:
+                if buf_chars:
+                    buf_chars.append(ch)
+                continue
+
+            x0 = l - origin_x
+            x1 = r - origin_x
+            top_y = page_h - (t - origin_y)
+            bot_y = page_h - (b - origin_y)
+            y_mid = 0.5 * (top_y + bot_y)
+            char_h = max(4.0, bot_y - top_y)
+
+            if buf_chars and prev_x1 is not None and prev_y_mid is not None:
+                if (
+                    abs(y_mid - prev_y_mid) > max(4.0, char_h * 0.7)
+                    or (x0 - prev_x1) > max(1.8, char_h * 0.25)
+                    or x0 < prev_x1 - char_h * 2.0
+                ):
+                    _flush_word()
+
+            buf_chars.append(ch)
+            if x0 < min_x0:
+                min_x0 = x0
+            if x1 > max_x1:
+                max_x1 = x1
+            if top_y < min_top:
+                min_top = top_y
+            if bot_y > max_bottom:
+                max_bottom = bot_y
+            prev_x1 = x1
+            prev_y_mid = y_mid
+
+        _flush_word()
+        return page_w, page_h, words
+    finally:
+        tp.close()
+
+
+def _extract_pages_words(resolved_path: Path) -> List[Tuple[float, float, List[Dict[str, Any]]]]:
+    """Extract (page_w, page_h, words) for every page using PDFium with pdfplumber fallback."""
+    if pdfium is not None and pdfium_c is not None:
+        try:
+            pages_out: List[Tuple[float, float, List[Dict[str, Any]]]] = []
+            with _PDFIUM_LOCK:
+                doc = pdfium.PdfDocument(str(resolved_path))
+                try:
+                    n_pages = len(doc)
+                    for idx in range(n_pages):
+                        page = doc[idx]
+                        try:
+                            pages_out.append(_extract_words_from_pdfium_page(page))
+                        finally:
+                            page.close()
+                finally:
+                    doc.close()
+            return pages_out
+        except Exception:
+            pass
+
+    pages_out = []
+    with pdfplumber.open(str(resolved_path)) as pdf:
+        for page in pdf.pages:
+            page_w = float(page.width or 612.0)
+            page_h = float(page.height or 792.0)
+            words = page.extract_words(
+                x_tolerance=1.5,
+                y_tolerance=3.0,
+                keep_blank_chars=False,
+            )
+            pages_out.append((page_w, page_h, words))
+            try:
+                page.flush_cache()
+            except Exception:
+                pass
+    return pages_out
 
 
 def _detect_and_order_columns(words: List[Dict[str, Any]], page_width: float) -> List[List[Dict[str, Any]]]:
@@ -332,136 +496,120 @@ class HierarchicalPDFParser:
         chunk_counter = 0
         current_section = "Abstract"
 
-        with pdfplumber.open(str(resolved_path)) as pdf:
-            total_pages = len(pdf.pages)
-            if total_pages == 0:
-                raise ValueError(f"PDF '{resolved_path.name}' contains 0 pages")
+        pages_data = _extract_pages_words(resolved_path)
+        total_pages = len(pages_data)
+        if total_pages == 0:
+            raise ValueError(f"PDF '{resolved_path.name}' contains 0 pages")
 
-            first_page_words = pdf.pages[0].extract_words(
-                x_tolerance=1.5,
-                y_tolerance=3.0,
-                keep_blank_chars=False,
+        first_page_w, _, first_page_words = pages_data[0]
+        first_page_lines = _detect_and_order_columns(first_page_words, first_page_w)
+
+        paper_meta = paper_metadata_override or extract_bibliographic_metadata(
+            resolved_path,
+            first_page_lines,
+            total_pages=total_pages,
+            paper_id_override=paper_id_override,
+        )
+
+        for page_idx, (page_w, page_h, words) in enumerate(pages_data):
+            page_num = page_idx + 1
+            if not words:
+                continue
+
+            lines = (
+                first_page_lines
+                if page_idx == 0
+                else _detect_and_order_columns(words, page_w)
             )
-            first_page_lines = _detect_and_order_columns(
-                first_page_words, float(pdf.pages[0].width or 612.0)
-            )
 
-            paper_meta = paper_metadata_override or extract_bibliographic_metadata(
-                resolved_path,
-                first_page_lines,
-                total_pages=total_pages,
-                paper_id_override=paper_id_override,
-            )
+            current_block_words: List[Dict[str, Any]] = []
+            current_word_count = 0
+            prev_line_bottom: Optional[float] = None
+            prev_line_x0: Optional[float] = None
 
-            for page_idx, page in enumerate(pdf.pages):
-                page_num = page_idx + 1
-                page_w = float(page.width or 612.0)
-                page_h = float(page.height or 792.0)
+            def _flush_chunk(block_words: List[Dict[str, Any]], sec_name: str) -> None:
+                nonlocal chunk_counter
+                if not block_words:
+                    return
+                raw_str = " ".join(str(w["text"]) for w in block_words)
+                cleaned_str = clean_scientific_text(raw_str)
+                word_list = cleaned_str.split()
+                if len(word_list) < self.min_chunk_words:
+                    return
 
-                words = (
-                    first_page_words
-                    if page_idx == 0
-                    else page.extract_words(
-                        x_tolerance=1.5,
-                        y_tolerance=3.0,
-                        keep_blank_chars=False,
+                x0 = min(0.98, max(0.0, min(float(w["x0"]) for w in block_words) / page_w))
+                y0 = min(0.98, max(0.0, min(float(w["top"]) for w in block_words) / page_h))
+                x1 = min(1.0, max(float(w["x1"]) for w in block_words) / page_w)
+                y1 = min(1.0, max(float(w["bottom"]) for w in block_words) / page_h)
+
+                x0_val = round(x0, 4)
+                y0_val = round(y0, 4)
+                width_val = max(0.02, min(round(1.0 - x0_val, 4), round(max(0.02, x1 - x0), 4)))
+                height_val = max(0.02, min(round(1.0 - y0_val, 4), round(max(0.02, y1 - y0), 4)))
+
+                chunks.append(
+                    TextChunk(
+                        id=f"{paper_meta.id}_c{chunk_counter}",
+                        paper_id=paper_meta.id,
+                        paper_title=paper_meta.title,
+                        section=sec_name,
+                        page_number=page_num,
+                        bbox=BoundingBox(
+                            page=page_num,
+                            x=x0_val,
+                            y=y0_val,
+                            width=width_val,
+                            height=height_val,
+                        ),
+                        text=cleaned_str,
+                        token_count=max(1, len(word_list)),
                     )
                 )
-                if not words:
-                    continue
+                chunk_counter += 1
 
-                lines = (
-                    first_page_lines
-                    if page_idx == 0
-                    else _detect_and_order_columns(words, page_w)
-                )
+            for line in lines:
+                line_raw = " ".join(str(w["text"]) for w in line).strip()
+                line_top = min(float(w["top"]) for w in line)
+                line_bottom = max(float(w["bottom"]) for w in line)
+                line_x0 = min(float(w["x0"]) for w in line)
 
-                current_block_words: List[Dict[str, Any]] = []
-                current_word_count = 0
-                prev_line_bottom: Optional[float] = None
-                prev_line_x0: Optional[float] = None
-
-                def _flush_chunk(block_words: List[Dict[str, Any]], sec_name: str) -> None:
-                    nonlocal chunk_counter
-                    if not block_words:
-                        return
-                    raw_str = " ".join(str(w["text"]) for w in block_words)
-                    cleaned_str = clean_scientific_text(raw_str)
-                    word_list = cleaned_str.split()
-                    if len(word_list) < self.min_chunk_words:
-                        return
-
-                    x0 = max(0.0, min(float(w["x0"]) for w in block_words) / page_w)
-                    y0 = max(0.0, min(float(w["top"]) for w in block_words) / page_h)
-                    x1 = min(1.0, max(float(w["x1"]) for w in block_words) / page_w)
-                    y1 = min(1.0, max(float(w["bottom"]) for w in block_words) / page_h)
-
-                    width = max(0.05, min(1.0 - x0, x1 - x0))
-                    height = max(0.02, min(1.0 - y0, y1 - y0))
-
-                    chunks.append(
-                        TextChunk(
-                            id=f"{paper_meta.id}_c{chunk_counter}",
-                            paper_id=paper_meta.id,
-                            paper_title=paper_meta.title,
-                            section=sec_name,
-                            page_number=page_num,
-                            bbox=BoundingBox(
-                                page=page_num,
-                                x=round(x0, 4),
-                                y=round(y0, 4),
-                                width=round(width, 4),
-                                height=round(height, 4),
-                            ),
-                            text=cleaned_str,
-                            token_count=max(1, len(word_list)),
-                        )
-                    )
-                    chunk_counter += 1
-
-                for line in lines:
-                    line_raw = " ".join(str(w["text"]) for w in line).strip()
-                    line_top = min(float(w["top"]) for w in line)
-                    line_bottom = max(float(w["bottom"]) for w in line)
-                    line_x0 = min(float(w["x0"]) for w in line)
-
-                    detected_section = categorize_section_heading(line_raw)
-                    if detected_section is not None:
-                        _flush_chunk(current_block_words, current_section)
-                        current_block_words = []
-                        current_word_count = 0
-                        current_section = detected_section
-                        prev_line_bottom = line_bottom
-                        prev_line_x0 = line_x0
-                        continue
-
-                    # Detect column switch (when x0 jumps from left column to right column and y jumps upward)
-                    column_switched = (
-                        prev_line_bottom is not None
-                        and prev_line_x0 is not None
-                        and (line_top < prev_line_bottom - 40.0)
-                        and abs(line_x0 - prev_line_x0) > page_w * 0.25
-                    )
-                    vertical_gap = (
-                        (line_top - prev_line_bottom) if prev_line_bottom is not None else 0.0
-                    )
-
-                    if (
-                        column_switched
-                        or (vertical_gap > 11.0 and current_word_count >= self.min_chunk_words)
-                        or (current_word_count + len(line) > self.max_chunk_words)
-                    ):
-                        _flush_chunk(current_block_words, current_section)
-                        current_block_words = list(line)
-                        current_word_count = len(line)
-                    else:
-                        current_block_words.extend(line)
-                        current_word_count += len(line)
-
+                detected_section = categorize_section_heading(line_raw)
+                if detected_section is not None:
+                    _flush_chunk(current_block_words, current_section)
+                    current_block_words = []
+                    current_word_count = 0
+                    current_section = detected_section
                     prev_line_bottom = line_bottom
                     prev_line_x0 = line_x0
+                    continue
 
-                _flush_chunk(current_block_words, current_section)
+                # Detect column switch (when x0 jumps from left column to right column and y jumps upward)
+                column_switched = (
+                    prev_line_bottom is not None
+                    and prev_line_x0 is not None
+                    and (line_top < prev_line_bottom - 40.0)
+                    and abs(line_x0 - prev_line_x0) > page_w * 0.25
+                )
+                vertical_gap = (
+                    (line_top - prev_line_bottom) if prev_line_bottom is not None else 0.0
+                )
+
+                if (
+                    column_switched
+                    or (vertical_gap > 11.0 and current_word_count >= self.min_chunk_words)
+                    or (current_word_count + len(line) > self.max_chunk_words)
+                ):
+                    _flush_chunk(current_block_words, current_section)
+                    current_block_words = list(line)
+                    current_word_count = len(line)
+                else:
+                    current_block_words.extend(line)
+                    current_word_count += len(line)
+
+                prev_line_bottom = line_bottom
+                prev_line_x0 = line_x0
+
+            _flush_chunk(current_block_words, current_section)
 
         return paper_meta, chunks
 

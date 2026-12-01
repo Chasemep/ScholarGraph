@@ -91,12 +91,29 @@ export async function highlightKnowledgeGraph({
 }
 
 export async function uploadPdfFiles(files) {
-  const formData = new FormData()
-  Array.from(files).forEach((file) => {
-    formData.append('files', file)
+  const fileArray = Array.from(files)
+  // Upload files concurrently in per-file requests to avoid monolithic payload size limits,
+  // ensure per-document progress updates, and isolate single-file upload failures.
+  const taskPromises = fileArray.map(async (file) => {
+    try {
+      const formData = new FormData()
+      formData.append('files', file)
+      const { data } = await apiClient.post('/upload', formData)
+      return data
+    } catch (err) {
+      return [
+        {
+          task_id: `err_${Math.random().toString(36).substring(2, 9)}`,
+          filename: file.name,
+          status: 'failed',
+          progress_percentage: 100,
+          error_message: err.message || 'Upload failed',
+        },
+      ]
+    }
   })
-  const { data } = await apiClient.post('/upload', formData)
-  return data
+  const results = await Promise.all(taskPromises)
+  return results.flat()
 }
 
 export async function fetchUploadTaskStatus(taskId) {

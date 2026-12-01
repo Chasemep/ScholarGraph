@@ -210,7 +210,6 @@ export default function GraphCanvas({
       elements: cyElements,
       minZoom: 0.3,
       maxZoom: 2.4,
-      wheelSensitivity: 0.22,
       style: buildCytoscapeStylesheet(),
       layout: {
         name: 'preset',
