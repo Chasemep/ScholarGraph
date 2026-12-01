@@ -16,7 +16,7 @@ services:
       - SQLITE_DB_PATH=/app/data/sqlite/scholargraph.db
     volumes:
       - ./data/papers:/app/data/papers
-      - ./data/chromadb:/app/data/chromadb
+      - chroma_data:/app/data/chromadb
       - ./data/sqlite:/app/data/sqlite
     ports:
       - "8000:8000"
@@ -38,4 +38,7 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+
+volumes:
+  chroma_data:
 

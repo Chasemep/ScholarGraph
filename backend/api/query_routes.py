@@ -206,10 +206,24 @@ def ensure_corpus_indexed(force_reingest: bool = False) -> None:
     all_db_chunks = db.get_all_chunks()
     if len(bm25_index.chunks) != len(all_db_chunks):
         bm25_index.build_index(all_db_chunks)
-    if vector_store.count() == 0 and all_db_chunks:
-        batch_size = 100
-        for i in range(0, len(all_db_chunks), batch_size):
-            vector_store.index_chunks(all_db_chunks[i : i + batch_size])
+    if all_db_chunks:
+        try:
+            vec_count = vector_store.count()
+        except Exception:
+            vec_count = -1
+        if vec_count < len(all_db_chunks):
+            try:
+                if vec_count < 0:
+                    vector_store.recover_and_reindex(all_db_chunks)
+                else:
+                    batch_size = 100
+                    for i in range(0, len(all_db_chunks), batch_size):
+                        vector_store.index_chunks(all_db_chunks[i : i + batch_size])
+            except Exception as vec_exc:
+                if vector_store.is_compaction_or_hnsw_error(vec_exc):
+                    vector_store.recover_and_reindex(all_db_chunks)
+                else:
+                    raise
 
 
 @router.get("/documents", response_model=List[PaperMetadata])
@@ -239,23 +253,73 @@ def stream_paper_pdf(paper_id: str) -> FileResponse:
     )
 
 
-@router.delete("/documents/{paper_id}")
-def delete_document(paper_id: str) -> dict:
-    """Delete an indexed paper and its chunks from SQLite, ChromaDB, and BM25."""
-    paper = db.get_paper(paper_id)
-    if not paper:
-        raise HTTPException(status_code=404, detail=f"Paper with ID '{paper_id}' not found.")
+@router.delete("/documents")
+def delete_all_documents() -> dict:
+    """Delete all indexed papers and their PDFs/chunks from disk, SQLite, ChromaDB, and BM25."""
+    from backend.api.document_routes import INDEXING_LOCK
 
-    if paper.filepath:
+    with INDEXING_LOCK:
+        papers = db.list_papers()
+        deleted_count = 0
+        for paper in papers:
+            if paper.filepath:
+                try:
+                    file_store.delete_pdf(paper.filepath)
+                except Exception:
+                    pass
+            db.delete_paper(paper.id)
+            deleted_count += 1
+
+        # Reset the ChromaDB collection cleanly instead of per-paper deletes
+        # to prevent HNSW tombstone/compaction corruption on subsequent uploads.
         try:
-            file_store.delete_pdf(paper.filepath)
+            vector_store.reset_collection()
         except Exception:
             pass
 
-    db.delete_paper(paper_id)
-    vector_store.delete_paper_chunks(paper_id)
-    bm25_index.build_index(db.get_all_chunks())
-    db.set_system_flag("initial_seeding_done", "true")
+        bm25_index.build_index([])
+        db.set_system_flag("initial_seeding_done", "true")
+        try:
+            from backend.graph.entity_miner import entity_miner
+            from backend.graph.graph_builder import graph_builder
+
+            graph_builder.graph.clear()
+            entity_miner._paper_cache.clear()
+        except Exception:
+            pass
+    return {"deleted": True, "deleted_count": deleted_count}
+
+
+@router.delete("/documents/{paper_id}")
+def delete_document(paper_id: str) -> dict:
+    """Delete an indexed paper and its chunks from SQLite, ChromaDB, and BM25."""
+    from backend.api.document_routes import INDEXING_LOCK
+
+    with INDEXING_LOCK:
+        paper = db.get_paper(paper_id)
+        if not paper:
+            raise HTTPException(status_code=404, detail=f"Paper with ID '{paper_id}' not found.")
+
+        if paper.filepath:
+            try:
+                file_store.delete_pdf(paper.filepath)
+            except Exception:
+                pass
+
+        db.delete_paper(paper_id)
+        remaining_chunks = db.get_all_chunks()
+        if not remaining_chunks:
+            vector_store.reset_collection()
+        else:
+            try:
+                vector_store.delete_paper_chunks(paper_id)
+            except Exception as vec_exc:
+                if vector_store.is_compaction_or_hnsw_error(vec_exc):
+                    vector_store.recover_and_reindex(remaining_chunks)
+                else:
+                    raise
+        bm25_index.build_index(remaining_chunks)
+        db.set_system_flag("initial_seeding_done", "true")
     return {"deleted": True, "paper_id": paper_id}
 
 

@@ -55,6 +55,11 @@ export async function deleteDocument(paperId) {
   return data
 }
 
+export async function deleteAllDocuments() {
+  const { data } = await apiClient.delete('/documents')
+  return data
+}
+
 export async function submitQuery({ query, topK = 5, paperIds = null, apiKey = null, history = [] }) {
   const { data } = await apiClient.post('/query', {
     query,

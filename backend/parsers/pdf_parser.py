@@ -4,6 +4,7 @@ Supports single-column and two-column scientific layouts, extracts bibliographic
 and computes normalized paragraph bounding-box coordinates [page, x, y, width, height].
 """
 
+import logging
 import re
 import threading
 import uuid
@@ -12,6 +13,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pdfplumber
 import pypdf
+
+# Suppress noisy pypdf warnings on malformed PDF xref tables (e.g. "Ignoring wrong pointing object")
+logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 try:
     import pypdfium2 as pdfium
@@ -320,6 +324,143 @@ def _group_words_into_lines(words: List[Dict[str, Any]], y_tol: float = 4.5) -> 
     return lines
 
 
+_INVALID_METADATA_TITLE_TERMS = (
+    "overleaf example",
+    "untitled",
+    "microsoft word",
+    "latex",
+    "draft version",
+    "accepted version",
+    "manuscript no",
+    "report matter",
+    "arxiv:",
+    "doi:",
+    "http://",
+    "https://",
+    "publications of the",
+    "proceedings of the",
+    "journal of ",
+    "transactions on ",
+    "workshop on ",
+    "full author details",
+)
+
+_TITLE_BOILERPLATE_PREFIXES = (
+    "arxiv:",
+    "published as",
+    "published in",
+    "published online",
+    "preprint",
+    "draft version",
+    "accepted version",
+    "accepted for",
+    "submitted to",
+    "to appear in",
+    "doi:",
+    "received:",
+    "accepted:",
+    "communicated by:",
+    "japan. j. math",
+    "the mathematical society",
+    "copyright",
+    "vol.",
+    "issn",
+    "isbn",
+    "manuscript",
+    "current climate change reports",
+    "publications of",
+    "proceedings of",
+    "european workshop",
+    "international conference",
+    "annual conference",
+    "journal of ",
+    "astronomy & astrophysics",
+    "monthly notices",
+    "physical review",
+    "nature ",
+    "science ",
+    "et al.",
+    "report matter",
+    "corresponding author",
+    "correspondence",
+    "provided proper attribution",
+)
+
+_MONTH_NAMES = {
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+}
+
+_INVALID_AUTHOR_TOKENS = {
+    "aastex", "copyright", "author", "authors", "author(s)", "editor", "editors",
+    "iitm", "correspondence", "university", "institute", "department", "laboratory",
+    "college", "school", "center", "centre", "preprint", "manuscript", "draft",
+    "version", "abstract", "keywords", "arxiv", "ieee", "acm", "springer", "elsevier",
+    "consistent", "unknown", "overleaf", "latex", "revtex", "published", "accepted",
+    "submitted", "received", "journal", "proceedings", "workshop", "conference",
+}
+
+
+def _is_valid_title_candidate(text: str) -> bool:
+    """Return True if a line/metadata string looks like a real scientific paper title."""
+    s = text.strip("[]•\ufffd ")
+    if len(s) < 10 or len(s) > 220 or " " not in s:
+        return False
+    low = s.lower()
+    if "@" in s or "http://" in low or "https://" in low or "www." in low:
+        return False
+    if low.endswith((".pdf", ".dvi", ".tex", ".ps", ".doc", ".docx")):
+        return False
+    if any(low.startswith(p) for p in _TITLE_BOILERPLATE_PREFIXES):
+        return False
+    if any(term in low for term in _INVALID_METADATA_TITLE_TERMS):
+        return False
+    # Reject pure date/month lines like "November 2024" or "April 26, 2023"
+    alpha_words = [w.lower() for w in re.findall(r"[A-Za-z]+", s)]
+    if not alpha_words or len(alpha_words) < 2:
+        return False
+    if alpha_words[0] in _MONTH_NAMES and len(alpha_words) <= 3:
+        return False
+    if re.match(r"^[A-Za-z.\s]+\d+,\s*\d+[\-\u2013\ufffd]\d+\s*\(\d{4}\)", s):
+        return False
+    if categorize_section_heading(s) is not None:
+        return False
+    return True
+
+
+def _is_valid_author_name(raw_name: str) -> bool:
+    """Reject institutions, boilerplate words, emails, and numeric tokens from author names."""
+    name = re.sub(r"[\d*†‡§¶]+", "", raw_name).strip(" .,;:()[]{}•·")
+    if len(name) < 3 or len(name) > 50 or "@" in name or ":" in name:
+        return False
+    tokens = [t.strip(".").lower() for t in name.split() if t.strip(".")]
+    if not tokens or len(tokens) > 5:
+        return False
+    if any(t in _INVALID_AUTHOR_TOKENS for t in tokens):
+        return False
+    # Must contain at least one alphabetic surname >= 2 chars
+    if not any(len(t) >= 2 and t.isalpha() for t in tokens):
+        return False
+    return True
+
+
+def _extract_year_from_arxiv_id(text: str) -> Optional[int]:
+    """Derive exact publication year from an arXiv identifier (e.g. 2206.11770 -> 2022, quant-ph/0105031 -> 2001)."""
+    m_new = re.search(r"(?:arXiv:|_)(\d{2})(0[1-9]|1[0-2])\.\d{4,5}", text, flags=re.IGNORECASE)
+    if m_new:
+        yy = int(m_new.group(1))
+        yr = 2000 + yy if yy <= 30 else 1900 + yy
+        if 1991 <= yr <= 2030:
+            return yr
+    m_old = re.search(r"(?:arXiv:|/|_)(?:quant-ph|hep-th|astro-ph|cond-mat|gr-qc|math|cs)[/_](\d{2})(0[1-9]|1[0-2])\d{3}", text, flags=re.IGNORECASE)
+    if m_old:
+        yy = int(m_old.group(1))
+        yr = 2000 + yy if yy <= 30 else 1900 + yy
+        if 1991 <= yr <= 2030:
+            return yr
+    return None
+
+
 def extract_bibliographic_metadata(
     pdf_path: Path,
     first_page_lines: List[List[Dict[str, Any]]],
@@ -329,99 +470,143 @@ def extract_bibliographic_metadata(
     """Extract paper title, authors, publication year, DOI, and abstract from PDF metadata & page 1."""
     pypdf_title = ""
     pypdf_author = ""
+    pypdf_year: Optional[int] = None
     try:
         reader = pypdf.PdfReader(str(pdf_path))
         if reader.metadata:
             pypdf_title = (reader.metadata.title or "").strip()
             pypdf_author = (reader.metadata.author or "").strip()
+            raw_date = str(
+                reader.metadata.get("/CreationDate")
+                or reader.metadata.get("/ModDate")
+                or ""
+            )
+            dm = re.search(r"D:((?:199|20[0-2])\d)", raw_date)
+            if dm:
+                pypdf_year = int(dm.group(1))
     except Exception:
         pass
 
-    line_strings = [
-        clean_scientific_text(" ".join(w["text"] for w in line))
-        for line in first_page_lines
-    ]
-    line_strings = [s for s in line_strings if s]
+    line_entries: List[Tuple[str, float]] = []
+    for line in first_page_lines:
+        txt = clean_scientific_text(" ".join(w["text"] for w in line))
+        if not txt:
+            continue
+        heights = [max(1.0, float(w["bottom"]) - float(w["top"])) for w in line]
+        heights.sort()
+        med_h = heights[len(heights) // 2]
+        line_entries.append((txt, med_h))
 
-    # Title heuristic: prefer valid pypdf title, else first non-boilerplate line on page 1
+    line_strings = [s for s, _ in line_entries]
+
+    # Title heuristic: prefer valid pypdf title, else select the largest-font valid title lines on page 1
     title = ""
     title_line_idx = -1
-    is_valid_pypdf_title = (
-        bool(pypdf_title)
-        and len(pypdf_title) > 5
-        and " " in pypdf_title
-        and not pypdf_title.lower().endswith((".pdf", ".dvi", ".tex", ".ps", ".doc", ".docx"))
-        and not pypdf_title.lower().startswith(("arxiv:", "doi:", "untitled", "microsoft word"))
-    )
-    if is_valid_pypdf_title:
-        title = pypdf_title
+    if _is_valid_title_candidate(pypdf_title):
+        title = clean_scientific_text(pypdf_title)
     else:
-        boilerplate_prefixes = (
-            "arxiv:",
-            "published as",
-            "preprint",
-            "doi:",
-            "received:",
-            "accepted:",
-            "published online:",
-            "communicated by:",
-            "japan. j. math",
-            "the mathematical society",
-            "copyright",
-            "vol.",
-            "issn",
-        )
-        for idx, line_str in enumerate(line_strings[:10]):
-            cleaned_line = line_str.strip("[]•\ufffd ")
-            low_line = cleaned_line.lower()
-            if (
-                len(cleaned_line) >= 8
-                and not low_line.startswith(boilerplate_prefixes)
-                and not re.match(r"^[A-Za-z.\s]+\d+,\s*\d+[\-\u2013\ufffd]\d+\s*\(\d{4}\)", cleaned_line)
-                and categorize_section_heading(cleaned_line) is None
-            ):
-                title = cleaned_line
-                title_line_idx = idx
-                break
-    if not title:
-        title = pdf_path.stem.replace("_", " ").title()
+        top_candidates = [
+            (idx, txt, h)
+            for idx, (txt, h) in enumerate(line_entries[:14])
+            if _is_valid_title_candidate(txt)
+        ]
+        if top_candidates:
+            # Prefer lines with the largest font height among top valid lines (avoids small 8pt journal banners)
+            max_h = max(h for _, _, h in top_candidates)
+            best_idx, best_txt, best_h = next(
+                (idx, txt, h) for idx, txt, h in top_candidates if h >= max_h * 0.88
+            )
+            title_parts = [best_txt.strip("[]•\ufffd ")]
+            title_line_idx = best_idx
+            # Join an immediately following continuation line if it shares the same large title font
+            if best_idx + 1 < len(line_entries):
+                next_txt, next_h = line_entries[best_idx + 1]
+                if (
+                    abs(next_h - best_h) <= max(1.5, best_h * 0.14)
+                    and len(next_txt) >= 4
+                    and len(title_parts[0]) + len(next_txt) <= 180
+                    and not next_txt.lower().startswith(("abstract", "authors:", "by "))
+                    and "@" not in next_txt
+                    and categorize_section_heading(next_txt) is None
+                    and not _is_valid_author_name(next_txt.split(",")[0])
+                ):
+                    title_parts.append(next_txt.strip("[]•\ufffd "))
+            title = " ".join(title_parts)
 
-    # Authors heuristic
+    if not title:
+        # Clean filename stem fallback (strip trailing arXiv ID if present)
+        clean_stem = re.sub(r"_(?:\d{4}\.\d{4,5}|[a-z-]+_\d{7})$", "", pdf_path.stem, flags=re.IGNORECASE)
+        title = clean_stem.replace("_", " ").strip() or pdf_path.stem.replace("_", " ").title()
+
+    # Authors heuristic (strictly filtered against boilerplate / institutions)
     authors: List[str] = []
     if pypdf_author and len(pypdf_author) > 2:
-        authors = [a.strip() for a in re.split(r"[,;]| and ", pypdf_author) if a.strip()]
+        raw_parts = [a.strip() for a in re.split(r"[,;]| and ", pypdf_author) if a.strip()]
+        authors = [a for a in raw_parts if _is_valid_author_name(a)]
     if not authors:
-        for line_str in line_strings[1:8]:
+        for line_str in line_strings[1:10]:
             if line_str.lower().startswith("authors:"):
                 raw_auth = line_str.split(":", 1)[1]
                 raw_auth = re.sub(r"\(\d{4}\)", "", raw_auth)
-                authors = [a.strip() for a in raw_auth.split(",") if a.strip()]
+                authors = [a.strip() for a in raw_auth.split(",") if _is_valid_author_name(a)]
+                if authors:
+                    break
+    if not authors and title_line_idx >= 0:
+        for offset in (1, 2):
+            if title_line_idx + offset >= len(line_strings):
                 break
-    if not authors and title_line_idx >= 0 and title_line_idx + 1 < len(line_strings):
-        candidate_auth_line = line_strings[title_line_idx + 1].strip()
-        if (
-            3 <= len(candidate_auth_line) <= 110
-            and not candidate_auth_line.lower().startswith(("abstract", "received:", "doi:", "1.", "keywords"))
-        ):
-            parts = [
-                p.strip(" •·*†‡1234567890\ufffd")
-                for p in re.split(r"[,;•·\u00b7\ufffd]|\band\b", candidate_auth_line)
-            ]
-            authors = [p for p in parts if len(p) >= 3 and any(c.isalpha() for c in p)]
+            candidate_auth_line = line_strings[title_line_idx + offset].strip()
+            if (
+                3 <= len(candidate_auth_line) <= 130
+                and "@" not in candidate_auth_line
+                and not candidate_auth_line.lower().startswith(("abstract", "received:", "doi:", "1.", "keywords", "draft"))
+            ):
+                parts = [
+                    p.strip(" •·*†‡1234567890\ufffd")
+                    for p in re.split(r"[,;•·\u00b7\ufffd]|\band\b", candidate_auth_line)
+                ]
+                valid = [p for p in parts if _is_valid_author_name(p)]
+                if valid:
+                    authors = valid
+                    break
     if not authors:
         authors = ["Unknown Author"]
 
-    # Year & DOI heuristic from page 1 text
+    # Year heuristic: prioritize exact arXiv stamp (page 1 or filename) > header date > PDF CreationDate > page-1 fallback
     page1_full = "\n".join(line_strings)
-    year: Optional[int] = None
-    year_matches = re.findall(r"\b(199\d|20[0-2]\d)\b", page1_full)
-    if year_matches:
-        year = int(year_matches[0])
+    year: Optional[int] = (
+        _extract_year_from_arxiv_id(page1_full)
+        or _extract_year_from_arxiv_id(pdf_path.name)
+    )
+    if year is None:
+        # Look for explicit date lines near top of page 1 (before Abstract)
+        header_block = "\n".join(line_strings[:10])
+        date_match = re.search(
+            r"(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:\d{1,2},?\s+)?(199\d|20[0-2]\d)",
+            header_block,
+            flags=re.IGNORECASE,
+        )
+        if date_match:
+            year = int(date_match.group(1))
+    if year is None and pypdf_year is not None:
+        year = pypdf_year
+    if year is None:
+        header_years = re.findall(r"\b(199\d|20[0-2]\d)\b", "\n".join(line_strings[:8]))
+        if header_years:
+            year = int(header_years[0])
+    if year is None:
+        year_matches = re.findall(r"\b(199\d|20[0-2]\d)\b", page1_full)
+        if year_matches:
+            # Prefer the most recent plausible year on page 1 rather than an old historical citation
+            year = max(int(y) for y in year_matches)
 
-    # Append author surnames to title if not already present so author-named queries (e.g. "Cucker-Smale model")
-    # match the paper's chunks across BM25, ChromaDB, and Cross-Encoder reranking
+    # Append clean author surnames to title only when surnames are genuine person names (not boilerplate)
     if authors and authors != ["Unknown Author"]:
-        surnames = [a.split()[-1] for a in authors[:2] if a.split()]
+        surnames = [
+            a.split()[-1].strip(",.")
+            for a in authors[:2]
+            if a.split() and _is_valid_author_name(a) and len(a.split()[-1].strip(",.")) >= 3 and a.split()[-1].strip(",.").isalpha()
+        ]
         if surnames and not any(s.lower() in title.lower() for s in surnames):
             author_tag = " & ".join(surnames)
             title = f"{title} ({author_tag}{f', {year}' if year else ''})"

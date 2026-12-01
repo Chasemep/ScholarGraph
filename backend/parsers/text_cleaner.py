@@ -73,6 +73,11 @@ def clean_scientific_text(raw_text: str) -> str:
     # Strip PDF font CID fallback markers such as (cid:2)
     text = re.sub(r"\(cid:\d+\)", "", text)
 
+    # Rejoin PDF soft hyphens (U+00AD) across line breaks BEFORE stripping Cf control characters,
+    # otherwise words like "esti\u00ad mator" or "lan\u00ad guage" split into two broken tokens.
+    text = re.sub(r"([A-Za-z])\u00ad\s*([a-z])", r"\1\2", text)
+    text = text.replace("\u00ad", "")
+
     # Normalize Unicode with NFC (keeps Greek letters α, β, γ, Δ, Θ, Ω intact)
     text = unicodedata.normalize("NFC", text)
 
@@ -81,10 +86,10 @@ def clean_scientific_text(raw_text: str) -> str:
         ch for ch in text if ch in ("\n", "\t", " ") or unicodedata.category(ch)[0] != "C"
     )
 
-    # Rejoin words hyphenated across line breaks (e.g., "trans-\nformer" or "trans- former" -> "transformer")
+    # Rejoin words hyphenated across line breaks (e.g., "trans-\nformer" or "re- quire" -> "require")
     # while keeping genuine compound terms like "Self-Attention", "GPT-3", "low-rank"
-    text = re.sub(r"([a-z]{3,})-\s*\n\s*([a-z]{2,})", r"\1\2", text)
-    text = re.sub(r"([a-z]{3,})-\s+([a-z]{3,})", lambda m: _rejoin_if_broken_word(m.group(1), m.group(2)), text)
+    text = re.sub(r"([a-z]{2,})-\s*\n\s*([a-z]{2,})", lambda m: _rejoin_if_broken_word(m.group(1), m.group(2)), text)
+    text = re.sub(r"([a-z]{2,})-\s+([a-z]{2,})", lambda m: _rejoin_if_broken_word(m.group(1), m.group(2)), text)
 
     # Collapse redundant whitespace
     text = re.sub(r"[ \t]+", " ", text)

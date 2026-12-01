@@ -115,6 +115,61 @@ METHOD_HEAD_NOUNS: Tuple[str, ...] = (
     "confinement",
     "penalty",
     "noise",
+    "equilibrium",
+    "equilibria",
+    "auction",
+    "auctions",
+    "encryption",
+    "decryption",
+    "cryptography",
+    "signature",
+    "proof",
+    "proofs",
+    "pruning",
+    "distillation",
+    "retrieval",
+    "generation",
+    "segmentation",
+    "localization",
+    "mapping",
+    "reconstruction",
+    "denoising",
+    "forecasting",
+    "electrolyte",
+    "electrolytes",
+    "electrode",
+    "electrodes",
+    "battery",
+    "batteries",
+    "catalyst",
+    "catalysis",
+    "insulator",
+    "insulators",
+    "superconductor",
+    "superconductors",
+    "transistor",
+    "transistors",
+    "spectrum",
+    "spectra",
+    "transit",
+    "timing",
+    "array",
+    "arrays",
+    "observer",
+    "controller",
+    "control",
+    "planner",
+    "planning",
+    "routing",
+    "scheduling",
+    "allocation",
+    "pricing",
+    "consensus",
+    "flocking",
+    "distribution",
+    "approximation",
+    "expansion",
+    "inversion",
 )
 
 _HEAD_NOUN_ALT = "|".join(sorted(METHOD_HEAD_NOUNS, key=len, reverse=True))
@@ -182,7 +237,8 @@ LEADING_DISCOURSE_WORDS: Set[str] = {
     "direct", "indirect", "explicit", "implicit", "independent", "dependent", "related",
     "relevant", "separate", "distinct", "unique", "multiple", "accurate", "precise",
     "create", "exist", "connect", "performing", "larger", "smaller", "state-of-the-art",
-    "pre-train", "pre-trained", "control", "layer",
+    "pre-train", "pre-trained", "control", "layer", "popular", "best-fit", "lower",
+    "upper", "raw", "advanced", "generalist", "fiducial", "future", "eve", "alice", "bob",
     "however", "therefore", "thus", "hence", "moreover", "furthermore", "indeed", "although",
     "because", "since", "whether", "whereas", "until", "unless", "instead", "existence",
     "region", "dream", "increase", "decrease", "connection", "role", "effect", "impact",
@@ -323,6 +379,17 @@ GENERIC_NON_METHOD_PHRASES: Set[str] = {
     "general relativity",
     "special relativity",
     "standard model",
+    "statistical method",
+    "popular method",
+    "best-fit model",
+    "generalist model",
+    "advanced model",
+    "fiducial model",
+    "control model",
+    "lower network",
+    "raw count",
+    "nlp technique",
+    "error mechanism",
 }
 
 # Datasets, metrics, and citation cues (evaluation/citation metadata, not methods)
@@ -845,6 +912,15 @@ def find_entity_evidence_in_paper(
     }
 
 
+_NON_CITATION_SURNAMES: Set[str] = {
+    "author", "authors", "editor", "editors", "unknown", "university", "institute",
+    "department", "college", "laboratory", "challenge", "solution", "place", "vision",
+    "robust", "studies", "paper", "model", "system", "method", "network", "learning",
+    "abstract", "introduction", "draft", "version", "copyright", "aastex", "overleaf",
+    "arxiv", "ieee", "acm", "springer", "elsevier", "correspondence", "matter",
+}
+
+
 def find_citation_occurrences_in_paper(
     citing_paper: PaperMetadata,
     cited_paper: PaperMetadata,
@@ -853,25 +929,34 @@ def find_citation_occurrences_in_paper(
     """Find all passages (page, section, bbox, snippet) in `citing_paper` that cite `cited_paper`."""
     patterns: List[str] = list(CITATION_CUES.get(cited_paper.id, []))
 
-    # Add high-precision author surname + year cue and title cue for any uploaded paper
-    if cited_paper.authors:
+    # 1. Exact arXiv identifier cue (highest precision when present in DOI or filename)
+    arxiv_src = f"{cited_paper.doi or ''} {cited_paper.filepath or ''}"
+    arxiv_m = re.search(r"(\d{4}\.\d{4,5})", arxiv_src)
+    if arxiv_m:
+        patterns.append(rf"\b{re.escape(arxiv_m.group(1))}\b")
+
+    # 2. High-precision author surname + year citation cue (strict surname validation & tight syntax)
+    if cited_paper.authors and cited_paper.year:
         first_author = str(cited_paper.authors[0]).strip()
         surname = first_author.split()[-1].strip(",.") if first_author else ""
-        if len(surname) >= 3:
-            if cited_paper.year:
-                patterns.append(
-                    rf"\b{re.escape(surname)}\s+et\s+al\.?,?\s*\(?{cited_paper.year}\)?"
-                )
-                patterns.append(
-                    rf"\b{re.escape(surname)}[^\n.;()]{{0,25}}\({cited_paper.year}\)"
-                )
-            elif len(surname) >= 6:
-                patterns.append(rf"\b{re.escape(surname)}\s+et\s+al\b")
+        if (
+            re.match(r"^[A-Z][a-zA-Z\-]{2,}$", surname)
+            and surname.lower() not in _NON_CITATION_SURNAMES
+        ):
+            patterns.append(
+                rf"\b{re.escape(surname)}\s+et\s+al\.?,?\s*\(?{cited_paper.year}\)?"
+            )
+            patterns.append(
+                rf"\b{re.escape(surname)}(?:\s*(?:&|and)\s+[A-Z][a-zA-Z\-]+)?,?\s*\({cited_paper.year}\)"
+            )
 
+    # 3. Full title cue (requires >= 5 words and >= 30 chars so generic 2-word topic prefixes never false-match)
     clean_title = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", cited_paper.title).strip()
-    if len(clean_title) >= 12:
+    if len(clean_title) >= 30 and len(clean_title.split()) >= 5:
+        patterns.append(re.escape(clean_title))
+    elif ":" in clean_title:
         short_title = clean_title.split(":")[0].strip()
-        if len(short_title) >= 12:
+        if len(short_title) >= 30 and len(short_title.split()) >= 4:
             patterns.append(re.escape(short_title))
 
     if not patterns:

@@ -43,6 +43,7 @@ class BM25IndexManager:
     def __init__(self) -> None:
         self.chunks: List[TextChunk] = []
         self.tokenized_corpus: List[List[str]] = []
+        self.chunk_title_tokens: List[set[str]] = []
         self.bm25: Optional[BM25Okapi] = None
 
     def build_index(self, chunks: List[TextChunk]) -> int:
@@ -50,11 +51,16 @@ class BM25IndexManager:
         self.chunks = list(chunks)
         if not self.chunks:
             self.tokenized_corpus = []
+            self.chunk_title_tokens = []
             self.bm25 = None
             return 0
 
         self.tokenized_corpus = [
             tokenize_scientific_text(f"{c.paper_title or ''} {c.section} {c.text}")
+            for c in self.chunks
+        ]
+        self.chunk_title_tokens = [
+            {t for t in tokenize_scientific_text(c.paper_title or "") if len(t) >= 3}
             for c in self.chunks
         ]
         if any(len(tokens) > 0 for tokens in self.tokenized_corpus):
@@ -77,6 +83,7 @@ class BM25IndexManager:
         if not query_tokens:
             return []
 
+        query_token_set = set(query_tokens)
         scores = self.bm25.get_scores(query_tokens)
         allowed_papers = set(paper_ids) if paper_ids else None
 
@@ -94,6 +101,13 @@ class BM25IndexManager:
                 adj_score *= 1.18
             elif sec_lower == "references":
                 adj_score *= 0.65
+            # Gentle boost when the user's query explicitly names almost the entire paper title
+            # (fixes short-title papers like "Cosmic Microwave Background Images" being outranked by longer peers)
+            title_toks = self.chunk_title_tokens[idx] if idx < len(self.chunk_title_tokens) else set()
+            if len(title_toks) >= 3:
+                overlap_ratio = len(title_toks & query_token_set) / len(title_toks)
+                if overlap_ratio >= 0.75:
+                    adj_score *= 1.45
             scored_indices.append((idx, adj_score))
 
         scored_indices.sort(key=lambda item: item[1], reverse=True)

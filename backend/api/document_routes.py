@@ -27,7 +27,7 @@ INDEXING_LOCK = threading.Lock()
 def process_pdf_ingestion_task(task_id: str, filename: str, content: bytes) -> None:
     """Execute staged PDF ingestion: Save -> Parse coordinates -> Embed in ChromaDB -> Rebuild BM25."""
     saved_path: Optional[Path] = None
-    paper_saved = False
+    saved_paper_id: Optional[str] = None
     with INGESTION_SEMAPHORE:
         try:
             INGESTION_TASKS[task_id] = IngestionStatus(
@@ -50,13 +50,20 @@ def process_pdf_ingestion_task(task_id: str, filename: str, content: bytes) -> N
 
             with INDEXING_LOCK:
                 db.upsert_paper(paper_meta)
-                paper_saved = True
+                saved_paper_id = paper_meta.id
                 db.save_chunks(chunks)
 
                 if chunks:
-                    batch_size = 100
-                    for i in range(0, len(chunks), batch_size):
-                        vector_store.index_chunks(chunks[i : i + batch_size])
+                    try:
+                        batch_size = 100
+                        for i in range(0, len(chunks), batch_size):
+                            vector_store.index_chunks(chunks[i : i + batch_size])
+                    except Exception as vec_exc:
+                        if vector_store.is_compaction_or_hnsw_error(vec_exc):
+                            # Self-heal corrupt ChromaDB HNSW/WAL segment by rebuilding from SQLite
+                            vector_store.recover_and_reindex(db.get_all_chunks())
+                        else:
+                            raise
 
                 # Synchronize lexical BM25 index
                 bm25_index.build_index(db.get_all_chunks())
@@ -70,7 +77,15 @@ def process_pdf_ingestion_task(task_id: str, filename: str, content: bytes) -> N
                 progress_percentage=100,
             )
         except Exception as exc:
-            if saved_path is not None and not paper_saved:
+            # Roll back partially-written SQLite rows & PDF file so failed uploads never leave zombie papers
+            if saved_paper_id is not None:
+                try:
+                    with INDEXING_LOCK:
+                        db.delete_paper(saved_paper_id)
+                        bm25_index.build_index(db.get_all_chunks())
+                except Exception:
+                    pass
+            if saved_path is not None:
                 try:
                     rel = file_store.get_relative_filepath(saved_path)
                     if not any(p.filepath == rel for p in db.list_papers()):

@@ -137,6 +137,103 @@ ACADEMIC_STOPWORDS: Set[str] = {
     "with",
     "from",
     "the",
+    "due",
+    "into",
+    "onto",
+    "over",
+    "under",
+    "through",
+    "between",
+    "among",
+    "during",
+    "without",
+    "within",
+    "about",
+    "using",
+    "given",
+    "based",
+    "where",
+    "when",
+    "that",
+    "which",
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "sept",
+    "oct",
+    "nov",
+    "dec",
+    "draft",
+    "version",
+    "accepted",
+    "submitted",
+    "published",
+    "example",
+    "report",
+    "matter",
+    "details",
+    "author",
+    "authors",
+    "workshop",
+    "symposium",
+    "proceedings",
+    "publications",
+}
+
+_EDGE_FUNCTION_WORDS: Set[str] = {
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by",
+    "from", "via", "as", "and", "or", "nor", "but", "into", "onto", "per",
+    "due", "over", "under", "between", "among", "through", "during", "upon",
+    "about", "using", "used", "based", "given", "when", "where", "that",
+    "which", "than", "then", "also", "both", "each", "more", "most", "very",
+    "new", "novel", "recent", "current", "existing", "proposed", "popular",
+    "best-fit", "advanced", "generalist", "fiducial", "standard", "simple",
+    "raw", "lower", "upper", "future",
+}
+
+_GENERIC_NON_TOPIC_PHRASES: Set[str] = {
+    "best-fit model",
+    "best fit model",
+    "advanced model",
+    "generalist model",
+    "statistical method",
+    "popular method",
+    "fiducial model",
+    "baseline model",
+    "proposed model",
+    "novel method",
+    "standard model",
+    "simple model",
+    "nlp technique",
+    "error mechanism",
+    "future work",
+    "related work",
+    "experimental result",
+    "experimental results",
+    "main result",
+    "main results",
+    "draft version",
+    "accepted version",
+    "overleaf example",
+    "report matter",
+    "full author details",
 }
 
 
@@ -144,6 +241,24 @@ def _clean_paper_title(raw_title: str) -> str:
     """Remove trailing (Author, Year) suffixes and normalize whitespace."""
     cleaned = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", raw_title or "").strip()
     return cleaned or raw_title
+
+
+def _has_duplicate_stem_tokens(words: List[str]) -> bool:
+    """Detect redundant phrases like 'Lithium-ion Lithium' or 'Single-cell Single'."""
+    seen_parts: Set[str] = set()
+    for w in words:
+        wl = w.lower().strip(".,;:!?()[]{}\"'")
+        if not wl:
+            continue
+        subparts = [p for p in re.split(r"[-_/]", wl) if len(p) >= 3]
+        if not subparts:
+            continue
+        # Check if full word or any meaningful stem duplicates a previously seen stem
+        stems = {wl.rstrip("s")} | {p.rstrip("s") for p in subparts}
+        if stems & seen_parts:
+            return True
+        seen_parts.update(stems)
+    return False
 
 
 def _sanitize_concept_phrase(raw: str) -> Optional[str]:
@@ -158,14 +273,26 @@ def _sanitize_concept_phrase(raw: str) -> Optional[str]:
         s = s[1:].strip()
     elif s.endswith(")") and "(" not in s:
         s = s[:-1].strip()
-    # Strip leading articles
-    s = re.sub(r"^(?:the|an|a)\s+", "", s, flags=re.IGNORECASE).strip()
+    # Strip leading and trailing function words/prepositions (e.g. "Graphene Due" -> "Graphene")
+    words = s.split()
+    while words and words[0].lower().strip(".,;:!?\"'") in _EDGE_FUNCTION_WORDS:
+        words.pop(0)
+    while words and words[-1].lower().strip(".,;:!?\"'") in _EDGE_FUNCTION_WORDS:
+        words.pop()
+    if not words:
+        return None
+    s = " ".join(words).strip(" .,;:!?\"'")
     if len(s) < 3 or len(s) > 46:
         return None
+    if s.lower() in _GENERIC_NON_TOPIC_PHRASES:
+        return None
     words = s.split()
+    # Reject duplicated words or hyphenated-prefix duplicates ("Lithium-ion Lithium")
+    if len(words) >= 2 and _has_duplicate_stem_tokens(words):
+        return None
     # Reject strings containing 2+ consecutive ALL-CAPS words longer than 2 chars that look like section headers
     all_caps_words = [
-        w for w in words if w.isupper() and len(w) > 2 and w not in {"BERT", "GPT", "LORA", "ROPE", "GLUE", "BLEU", "CUDA", "SRAM", "HBM", "FFN", "RNN", "CNN", "LSTM", "MLP", "NLP", "LLM", "LLMS"}
+        w for w in words if w.isupper() and len(w) > 2 and w not in {"BERT", "GPT", "LORA", "ROPE", "GLUE", "BLEU", "CUDA", "SRAM", "HBM", "FFN", "RNN", "CNN", "LSTM", "MLP", "NLP", "LLM", "LLMS", "MRI", "RNA", "DNA", "CMB", "QKD", "FHE", "SLAM", "GNN", "GCN", "VQE", "QAOA", "GAN", "VAE", "PPO", "DQN"}
     ]
     if len(all_caps_words) >= 2:
         return None
@@ -241,20 +368,66 @@ def _extract_candidate_phrases(
         if 6 <= len(clean_tm) <= 38:
             phrases[clean_tm] += 1.5
 
-    # Extract salient lowercase/mixed-case recurring technical bigrams/trigrams from abstract & opening text
-    # so macro-categories get natural domain labels without any predefined topic dictionary.
-    intro_tokens = [
-        t
-        for t in tokenize_scientific_text(intro_sample)
-        if t not in ACADEMIC_STOPWORDS and len(t) >= 3 and not t.isdigit()
-    ]
+    # Extract salient lowercase/mixed-case recurring technical trigrams and bigrams from abstract & opening text
+    # using raw word tokens (WITHOUT hyphen-compound expansion, preventing duplicates like "Lithium-ion Lithium")
+    # and respecting clause/sentence boundaries so macro-categories get clean, complete domain labels.
+    trigram_counts: Counter[str] = Counter()
     bigram_counts: Counter[str] = Counter()
-    for i in range(len(intro_tokens) - 1):
-        a, b = intro_tokens[i], intro_tokens[i + 1]
-        if a != b and not (a in ACADEMIC_STOPWORDS or b in ACADEMIC_STOPWORDS):
-            bigram_counts[f"{a} {b}"] += 1
+    for clause in re.split(r"[.,;:!?()\n\r]+", intro_sample):
+        raw_words = re.findall(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*", clause)
+        norm_words: List[str] = []
+        for rw in raw_words:
+            rl = rw.lower()
+            if len(rl) < 2:
+                continue
+            norm_words.append(rl)
+
+        for i in range(len(norm_words)):
+            # Trigrams: outer words must be non-stopwords; middle word may be a domain token
+            if i + 2 < len(norm_words):
+                w1, w2, w3 = norm_words[i], norm_words[i + 1], norm_words[i + 2]
+                if (
+                    len(w1) >= 3
+                    and len(w2) >= 2
+                    and len(w3) >= 3
+                    and w1 not in ACADEMIC_STOPWORDS
+                    and w1 not in _EDGE_FUNCTION_WORDS
+                    and w2 not in ACADEMIC_STOPWORDS
+                    and w2 not in _EDGE_FUNCTION_WORDS
+                    and w3 not in ACADEMIC_STOPWORDS
+                    and w3 not in _EDGE_FUNCTION_WORDS
+                    and not _has_duplicate_stem_tokens([w1, w2, w3])
+                ):
+                    trigram_counts[f"{w1} {w2} {w3}"] += 1
+
+            # Bigrams: both words must be non-stopword content terms
+            if i + 1 < len(norm_words):
+                a, b = norm_words[i], norm_words[i + 1]
+                if (
+                    len(a) >= 3
+                    and len(b) >= 3
+                    and a != b
+                    and a not in ACADEMIC_STOPWORDS
+                    and a not in _EDGE_FUNCTION_WORDS
+                    and b not in ACADEMIC_STOPWORDS
+                    and b not in _EDGE_FUNCTION_WORDS
+                    and not _has_duplicate_stem_tokens([a, b])
+                ):
+                    bigram_counts[f"{a} {b}"] += 1
+
+    accepted_trigrams: List[str] = []
+    for tg, cnt in trigram_counts.most_common(5):
+        if cnt >= 2:
+            cand_tg = _sanitize_concept_phrase(_smart_title_case(tg))
+            if cand_tg and len(cand_tg) >= 9:
+                phrases[cand_tg] += min(5.4, 2.0 + 0.85 * cnt)
+                accepted_trigrams.append(cand_tg.lower())
+
     for bg, cnt in bigram_counts.most_common(6):
         if cnt >= 2:
+            # Avoid adding a clipped 2-word fragment when its full 3-word phrase already recurs
+            if any(bg in tg for tg in accepted_trigrams):
+                continue
             cand_bg = _sanitize_concept_phrase(_smart_title_case(bg))
             if cand_bg and len(cand_bg) >= 6:
                 phrases[cand_bg] += min(4.5, 1.5 + 0.7 * cnt)
@@ -280,6 +453,17 @@ def _is_noisy_paper_title(title: str) -> bool:
             "arxiv:",
             "permission to",
             "copyright",
+            "draft version",
+            "accepted version",
+            "overleaf example",
+            "report matter",
+            "full author details",
+            "publications of the",
+            "proceedings of the",
+            "workshop on",
+            "submitted to",
+            "to appear in",
+            "preprint.",
         ]
     ):
         return True
@@ -579,12 +763,28 @@ def _choose_cluster_label(
 
     best_phrases: List[Tuple[float, str]] = []
     cluster_size = len(cluster_pids)
+    all_cluster_keys = list(phrase_scores.keys())
     for ph_key, base_score in phrase_scores.items():
         cov = phrase_doc_coverage[ph_key]
         # Strongly reward concepts shared by a majority of papers in the cluster
         coverage_multiplier = (1.0 + 1.4 * (cov - 1)) * (1.35 if cov >= max(2, math.ceil(cluster_size * 0.6)) else 1.0)
         discriminative_bonus = 1.4 if ph_key not in other_phrases else 0.85
-        final_score = base_score * coverage_multiplier * discriminative_bonus
+        # Prefer complete multi-word phrases (e.g. "Quantum Error Correction") over clipped 2-word prefixes ("Quantum Error")
+        completeness_factor = 1.0
+        ph_word_count = len(ph_key.split())
+        if ph_word_count == 2:
+            for other_key in all_cluster_keys:
+                if (
+                    other_key != ph_key
+                    and len(other_key.split()) >= 3
+                    and (other_key.startswith(ph_key + " ") or other_key.endswith(" " + ph_key))
+                    and phrase_doc_coverage[other_key] >= max(2, int(cov * 0.65))
+                ):
+                    completeness_factor = 0.72
+                    break
+        elif ph_word_count == 3 and cov >= 2:
+            completeness_factor = 1.15
+        final_score = base_score * coverage_multiplier * discriminative_bonus * completeness_factor
         best_phrases.append((final_score, canonical_display[ph_key]))
 
     best_phrases.sort(key=lambda x: x[0], reverse=True)

@@ -45,7 +45,7 @@ def test_t044_docker_compose_orchestration_and_volumes():
     assert "backend:" in text
     assert "frontend:" in text
     assert "./data/papers:/app/data/papers" in text
-    assert "./data/chromadb:/app/data/chromadb" in text
+    assert "chroma_data:/app/data/chromadb" in text
     assert "./data/sqlite:/app/data/sqlite" in text
     assert "condition: service_healthy" in text
 
