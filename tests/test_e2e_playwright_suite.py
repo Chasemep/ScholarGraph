@@ -76,8 +76,10 @@ def test_scholargraph_e2e_multi_paper_and_queries(setup_video_dir):
         # The modal replaces selected files with upload task cards
         page.wait_for_timeout(3000)
 
-        # Close the upload modal using Close or Cancel to unlock chat interface
-        close_btn = page.locator("button:has-text('Close'), button:has-text('Done'), button:has-text('Cancel')").first
+        # Close the upload modal using Run in Background, Close, Done, or Cancel to unlock chat interface
+        close_btn = page.locator(
+            "button:has-text('Run in Background'), button:has-text('Close'), button:has-text('Done'), button:has-text('Cancel')"
+        ).first
         expect(close_btn).to_be_visible()
         close_btn.click()
         expect(modal_title).to_be_hidden(timeout=10000)
@@ -92,7 +94,7 @@ def test_scholargraph_e2e_multi_paper_and_queries(setup_video_dir):
         ask_btn.click()
 
         # Verify assistant response appears and completes
-        page.wait_for_selector("article", timeout=60000)
+        expect(page.locator("article")).to_have_count(1, timeout=60000)
         page.wait_for_selector("div.animate-pulse", state="hidden", timeout=60000)
         
         first_article = page.locator("article").first
@@ -107,9 +109,8 @@ def test_scholargraph_e2e_multi_paper_and_queries(setup_video_dir):
         ask_btn.click()
 
         # Wait for second response
-        page.wait_for_selector("div.animate-pulse", state="visible", timeout=10000)
+        expect(page.locator("article")).to_have_count(2, timeout=60000)
         page.wait_for_selector("div.animate-pulse", state="hidden", timeout=60000)
-        expect(page.locator("article")).to_have_count(2, timeout=10000)
         second_article_text = page.locator("article").nth(1).inner_text()
         assert len(second_article_text) > 50
 
@@ -118,9 +119,8 @@ def test_scholargraph_e2e_multi_paper_and_queries(setup_video_dir):
         prompt_area.fill(simple_query)
         ask_btn.click()
 
-        page.wait_for_selector("div.animate-pulse", state="visible", timeout=10000)
+        expect(page.locator("article")).to_have_count(3, timeout=60000)
         page.wait_for_selector("div.animate-pulse", state="hidden", timeout=60000)
-        expect(page.locator("article")).to_have_count(3, timeout=10000)
         third_article_text = page.locator("article").nth(2).inner_text()
         assert any(term in third_article_text.lower() for term in ["d_k", "scaling", "sqrt", "dot-product", "dimension"])
 
@@ -129,9 +129,8 @@ def test_scholargraph_e2e_multi_paper_and_queries(setup_video_dir):
         prompt_area.fill(unrelated_query)
         ask_btn.click()
 
-        page.wait_for_selector("div.animate-pulse", state="visible", timeout=10000)
+        expect(page.locator("article")).to_have_count(4, timeout=60000)
         page.wait_for_selector("div.animate-pulse", state="hidden", timeout=60000)
-        expect(page.locator("article")).to_have_count(4, timeout=10000)
         fourth_article_text = page.locator("article").nth(3).inner_text()
         
         # Verify zero-hallucination refusal response
