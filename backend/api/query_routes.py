@@ -1,5 +1,6 @@
 """FastAPI routes for Hybrid RAG querying, document listing, and PDF binary streaming."""
 
+import difflib
 import re
 import time
 from pathlib import Path
@@ -378,10 +379,38 @@ FOLLOWUP_QUERY_REGEX = re.compile(
 
 BOILERPLATE_REGEX = re.compile(
     r"(?:contents lists available|journal homepage|www\.\w+|elsevier|springer|all rights reserved|"
-    r"received:? \d|accepted:? \d|published online|doi:? ?10\.|©|\bcopyright\b|issn|"
-    r"mathematical society of japan|j\. math\. anal\. appl\.)",
+    r"received:? \d|accepted:? \d|published online|doi:? ?10\.|©|\bcopyright\b|issn|isbn|"
+    r"mathematical society of japan|j\. math\. anal\. appl\.|"
+    r"cover design by|moral rights of the author|substitute for professional medical advice|"
+    r"invaluable guidance throughout this research|table of contents|\backnowledg(?:e)?ments?\b|"
+    r"printed in the united states|first published in)",
     re.IGNORECASE,
 )
+
+SUMMARY_QUERY_REGEX = re.compile(
+    r"\b(?:summar\w*|overview|key contributions?|main contributions?|walk me through|"
+    r"what (?:is|does) .{2,90} (?:about|cover|investigate|discuss)|"
+    r"explain .{0,60} (?:paper|book|thesis|article|study)|"
+    r"(?:this|the) paper (?:for a kid|in (?:more )?detail|simply)|"
+    r"in more detail|for a kid|eli5|broad(?:er)? summary)\b",
+    re.IGNORECASE,
+)
+
+SECTION_REQUEST_PATTERNS = [
+    ("conclusion", re.compile(r"\b(?:conclusions?|concluding|final remarks?|takeaways?)\b", re.IGNORECASE)),
+    ("results", re.compile(r"\b(?:results?|findings?|experiments?|benchmarks?|evaluation)\b", re.IGNORECASE)),
+    ("methods", re.compile(r"\b(?:method(?:s|ology)?|approach|architecture|model|algorithm)\b", re.IGNORECASE)),
+    ("discussion", re.compile(r"\b(?:discussion|limitations?|future work)\b", re.IGNORECASE)),
+    ("introduction", re.compile(r"\b(?:introduction|motivation|background)\b", re.IGNORECASE)),
+]
+
+_QUERY_META_WORDS = {
+    "summarize", "summary", "explain", "describe", "overview", "paper", "papers", "book", "thesis",
+    "article", "study", "about", "more", "detail", "detailed", "kid", "simply", "please", "tell",
+    "give", "show", "what", "does", "how", "why", "which", "where", "when", "this", "that", "the",
+    "and", "for", "with", "from", "into", "their", "compare", "comparison", "difference", "differences",
+    "key", "main", "contributions", "methodology", "findings", "approach",
+}
 
 MATH_SIGNAL_REGEX = re.compile(r"(=|\bdt\b|d[xv]\b|∑|Σ|α|β|τ|ξ|η|γ|δ|∥|≤|≥|→|\(\d{1,2}\))")
 
@@ -402,8 +431,23 @@ def _is_comparative_query(query: str) -> bool:
     return bool(COMPARATIVE_QUERY_REGEX.search(query))
 
 
+CONCEPTUAL_DEFINITION_REGEX = re.compile(
+    r"^\s*(?:what (?:is|are) (?:a |an )[\w\s\-]{2,45}\??|"
+    r"define\s+(?:a |an )[\w\s\-]{2,45}\??|"
+    r"explain\s+what\s+(?:a |an )[\w\s\-]{2,45}\s+(?:is|are)\??)\s*$",
+    re.IGNORECASE,
+)
+
+
 def _is_formula_query(query: str) -> bool:
-    return bool(FORMULA_QUERY_REGEX.search(query or ""))
+    if not query:
+        return False
+    # Never treat conceptual definition questions like "what is a differential equation?" as equation-only dumps!
+    if CONCEPTUAL_DEFINITION_REGEX.match(query.strip()):
+        return False
+    if re.search(r"\bwhat\s+(?:is|are)\s+(?:a|an)\s+[\w\-\s]{0,25}equation", query, re.IGNORECASE):
+        return False
+    return bool(FORMULA_QUERY_REGEX.search(query))
 
 
 def _is_followup_query(query: str, history: list) -> bool:
@@ -414,15 +458,248 @@ def _is_followup_query(query: str, history: list) -> bool:
 
 
 def _is_boilerplate_chunk(chunk: TextChunk) -> bool:
-    """Journal headers, copyright lines, title/author-only blocks carry no scientific content."""
+    """Journal headers, copyright lines, TOC/acknowledgement/title-only blocks carry no scientific content."""
     text = chunk.text or ""
     words = text.split()
-    if BOILERPLATE_REGEX.search(text) and len(words) < 60:
+    if BOILERPLATE_REGEX.search(text) and len(words) < 95:
+        return True
+    # Chapter-list Table of Contents blocks (e.g. "Chapter 1: ... Chapter 2: ...")
+    if len(re.findall(r"\bchapter\s+\d+\s*:", text, flags=re.IGNORECASE)) >= 2 and len(words) < 80:
         return True
     # Title / author block: short, mostly capitalised words, no sentence punctuation
     if len(words) < 25 and not re.search(r"[.;:]\s", text):
         return True
     return False
+
+
+def _is_summary_query(query: str) -> bool:
+    return bool(SUMMARY_QUERY_REGEX.search(query or ""))
+
+
+def _detect_requested_section(query: str) -> Optional[str]:
+    if not query:
+        return None
+    for sec_key, rx in SECTION_REQUEST_PATTERNS:
+        if rx.search(query):
+            return sec_key
+    return None
+
+
+def _detect_mentioned_papers(
+    query: str,
+    papers: List[PaperMetadata],
+    paper_ids_filter: Optional[List[str]] = None,
+) -> List[str]:
+    """Detect papers explicitly or loosely referenced by title (tolerant of typos like 'idenitication')."""
+    if not query or not papers:
+        return []
+    allowed = set(paper_ids_filter) if paper_ids_filter else None
+    q_lower = query.lower()
+    raw_q_tokens = [
+        t for t in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", q_lower)
+        if len(t) >= 3 and t not in _QUERY_META_WORDS
+    ]
+    if not raw_q_tokens:
+        return []
+
+    scored: List[tuple[float, str]] = []
+    for p in papers:
+        if allowed is not None and p.id not in allowed:
+            continue
+        clean_t = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", p.title or "").strip().lower()
+        if not clean_t:
+            continue
+        # Direct multi-word title substring match (e.g. "your brain on porn", "holograms and vocaloids")
+        prefix_clause = clean_t.split(":")[0].strip()
+        if len(prefix_clause) >= 12 and prefix_clause in q_lower:
+            scored.append((3.0, p.id))
+            continue
+
+        title_tokens = [
+            t for t in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", clean_t)
+            if len(t) >= 3 and t not in _QUERY_META_WORDS
+        ]
+        if not title_tokens:
+            continue
+
+        matched_title_tokens = 0
+        for tt in title_tokens:
+            if tt in raw_q_tokens:
+                matched_title_tokens += 1
+            elif len(tt) >= 5 and any(
+                abs(len(qt) - len(tt)) <= 2 and difflib.SequenceMatcher(None, qt, tt).ratio() >= 0.80
+                for qt in raw_q_tokens
+            ):
+                matched_title_tokens += 1
+
+        ratio = matched_title_tokens / len(title_tokens)
+        if matched_title_tokens >= 3 or (matched_title_tokens >= 2 and ratio >= 0.40):
+            scored.append((ratio + 0.25 * matched_title_tokens, p.id))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [pid for _, pid in scored[:4]]
+
+
+def _gather_summary_evidence(
+    query: str,
+    paper_ids: List[str],
+    requested_section: Optional[str] = None,
+    max_chunks_per_paper: int = 8,
+) -> List[dict]:
+    """Gather broad, multi-section substantive chunks (Abstract/Intro + Middle + Conclusions) for summary queries."""
+    all_chunks = db.get_all_chunks(paper_ids=paper_ids)
+    by_paper: dict = {}
+    for ch in all_chunks:
+        by_paper.setdefault(ch.paper_id, []).append(ch)
+
+    floor = max(settings.min_relevance_threshold + 0.22, 0.50)
+    out: List[dict] = []
+    seen: set = set()
+
+    def _add(ch: TextChunk, score: float) -> None:
+        if ch.id in seen or _is_boilerplate_chunk(ch):
+            return
+        seen.add(ch.id)
+        out.append({"chunk": ch, "relevance_score": round(max(score, floor), 4)})
+
+    for pid in paper_ids:
+        ordered = sorted(
+            by_paper.get(pid, []),
+            key=lambda c: (c.page_number, int(re.sub(r"\D", "", c.id.rsplit("_c", 1)[-1]) or 0)),
+        )
+        # Filter out References and front-matter boilerplate
+        substantive = [
+            c for c in ordered
+            if (c.section or "").strip().lower() != "references"
+            and not _is_boilerplate_chunk(c)
+            and len((c.text or "").split()) >= 28
+        ]
+        if not substantive:
+            substantive = [c for c in ordered if not _is_boilerplate_chunk(c)] or ordered
+        if not substantive:
+            continue
+
+        added_for_paper = 0
+        # 1) If user explicitly asked about a section (e.g. "conclusions"), pull matching section chunks first!
+        if requested_section:
+            sec_hits = [
+                c for c in substantive
+                if requested_section in (c.section or "").lower()
+                or (requested_section == "conclusion" and re.search(r"\bconclud|\bconclusion|\bin summary\b|\bfinally\b", c.text or "", re.I))
+            ]
+            # For conclusions, prefer the latter half of the document
+            if requested_section == "conclusion" and len(substantive) >= 6:
+                tail_start = int(len(substantive) * 0.72)
+                tail_hits = [c for c in substantive[tail_start:] if c in sec_hits] or substantive[-4:]
+                sec_hits = tail_hits
+            for c in sec_hits[:4]:
+                _add(c, floor + 0.15)
+                added_for_paper += 1
+
+        # 2) Opening substantive prose (skipping title/cover/TOC/foreword)
+        opening = [
+            c for c in substantive[:12]
+            if not re.match(r"^\s*(?:foreword|acknowledg|table of contents|preface)\b", c.text or "", re.I)
+        ] or substantive[:4]
+        for c in opening[:2]:
+            if added_for_paper >= max_chunks_per_paper:
+                break
+            _add(c, floor + 0.08)
+            added_for_paper += 1
+
+        # 3) Query-specific BM25 + vector hits within this paper
+        p_bm25 = bm25_index.search(query=query, top_k=8, paper_ids=[pid])
+        p_vec = vector_store.search(query=query, top_k=8, paper_ids=[pid])
+        for cand in reranker.fuse_and_rerank(query=query, bm25_results=p_bm25, vector_results=p_vec, top_n=3):
+            if added_for_paper >= max_chunks_per_paper:
+                break
+            if not _is_boilerplate_chunk(cand["chunk"]) and (cand["chunk"].section or "").lower() != "references":
+                _add(cand["chunk"], max(floor, float(cand.get("relevance_score", floor))))
+                added_for_paper += 1
+
+        # 4) Broad middle & conclusions coverage so long papers/theses/books aren't truncated to page 1-5!
+        n_sub = len(substantive)
+        if n_sub >= 6 and added_for_paper < max_chunks_per_paper:
+            sample_indices = [
+                int(n_sub * 0.35),
+                int(n_sub * 0.65),
+                int(n_sub * 0.88),
+                n_sub - 1,
+            ]
+            # Also explicitly include any chunk labeled Conclusion/Discussion
+            concl_chunks = [
+                c for c in substantive
+                if any(k in (c.section or "").lower() for k in ("conclusion", "discussion", "summary"))
+            ]
+            for c in concl_chunks[:2]:
+                if added_for_paper < max_chunks_per_paper:
+                    _add(c, floor + 0.05)
+                    added_for_paper += 1
+            for si in sample_indices:
+                if added_for_paper >= max_chunks_per_paper:
+                    break
+                _add(substantive[min(n_sub - 1, max(0, si))], floor)
+                added_for_paper += 1
+
+    return out
+
+
+def _collect_loose_related_evidence(
+    query: str,
+    bm25_hits: List[dict],
+    vector_hits: List[dict],
+    history_paper_ids: List[str],
+    paper_ids_filter: Optional[List[str]] = None,
+) -> List[dict]:
+    """Find genuinely related passages when strict cross-encoder scores dip below threshold.
+
+    Recognizes partial/conceptual relations (e.g. 'Explain what a PID controller is' -> Quadrotor PID paper,
+    or 'which paper adds state dependent delay?' -> Cucker-Smale delay papers) while still rejecting
+    completely unrelated out-of-scope queries (e.g. Ancient Mesopotamia vs Transformer papers).
+    """
+    from backend.rag.bm25_index import tokenize_scientific_text
+
+    q_tokens = {t for t in tokenize_scientific_text(query or "") if t not in _QUERY_META_WORDS}
+    allowed = set(paper_ids_filter) if paper_ids_filter else None
+    candidates: List[dict] = []
+    seen_ids: set = set()
+
+    # Check vector hits with genuine dense semantic similarity (>= 0.36) OR lexical overlap + moderate similarity (>= 0.24)
+    for vh in vector_hits[:10]:
+        ch: TextChunk = vh["chunk"]
+        if allowed is not None and ch.paper_id not in allowed:
+            continue
+        if ch.id in seen_ids or _is_boilerplate_chunk(ch) or (ch.section or "").lower() == "references":
+            continue
+        sim = float(vh.get("score", 0.0))
+        ch_tokens = set(tokenize_scientific_text(f"{ch.paper_title or ''} {ch.section} {ch.text}"))
+        overlap = len(q_tokens & ch_tokens)
+        in_history = ch.paper_id in history_paper_ids
+        if (
+            sim >= 0.38
+            or (overlap >= 2 and sim >= 0.24)
+            or (overlap >= 1 and sim >= 0.30)
+            or (in_history and overlap >= 1 and sim >= 0.20)
+        ):
+            seen_ids.add(ch.id)
+            boosted = max(settings.min_relevance_threshold + 0.08, min(0.85, sim + 0.08 * overlap))
+            candidates.append({"chunk": ch, "relevance_score": round(boosted, 4)})
+
+    # Also check top BM25 hits that share >= 2 domain tokens (or a technical acronym like 'pid', 'qaoa', 'lora')
+    for bh in bm25_hits[:8]:
+        ch = bh["chunk"]
+        if allowed is not None and ch.paper_id not in allowed:
+            continue
+        if ch.id in seen_ids or _is_boilerplate_chunk(ch) or (ch.section or "").lower() == "references":
+            continue
+        ch_tokens = set(tokenize_scientific_text(f"{ch.paper_title or ''} {ch.section} {ch.text}"))
+        overlap_toks = q_tokens & ch_tokens
+        if len(overlap_toks) >= 2 or (len(overlap_toks) >= 1 and ch.paper_id in history_paper_ids):
+            seen_ids.add(ch.id)
+            candidates.append({"chunk": ch, "relevance_score": round(settings.min_relevance_threshold + 0.08, 4)})
+
+    candidates.sort(key=lambda c: c["relevance_score"], reverse=True)
+    return candidates[:6]
 
 
 def _math_density(text: str) -> float:
@@ -660,11 +937,17 @@ def query_literature(request: QueryRequest) -> QueryResponse:
     bm25_hits = bm25_index.search(query=retrieval_query, top_k=20, paper_ids=request.paper_ids)
     vector_hits = vector_store.search(query=retrieval_query, top_k=20, paper_ids=request.paper_ids)
 
+    mentioned_paper_ids = _detect_mentioned_papers(request.query, existing_papers, request.paper_ids)
+    if not mentioned_paper_ids and retrieval_query != request.query:
+        mentioned_paper_ids = _detect_mentioned_papers(retrieval_query, existing_papers, request.paper_ids)
+
     is_comparative = _is_comparative_query(retrieval_query) or _is_comparative_query(request.query)
     is_formula = _is_formula_query(request.query) or _is_formula_query(retrieval_query)
+    is_summary = _is_summary_query(request.query) or _is_summary_query(retrieval_query)
+    requested_section = _detect_requested_section(request.query)
     multi_paper_mode = is_comparative or is_formula or bool(focus_paper_ids)
 
-    effective_top_k = max(request.top_k, 8) if multi_paper_mode else request.top_k
+    effective_top_k = max(request.top_k, 8) if (multi_paper_mode or is_summary) else request.top_k
     top_ranked = reranker.fuse_and_rerank(
         query=retrieval_query,
         bm25_results=bm25_hits,
@@ -673,10 +956,21 @@ def query_literature(request: QueryRequest) -> QueryResponse:
     )
     top_ranked = [c for c in top_ranked if not _is_boilerplate_chunk(c["chunk"])] or top_ranked
 
-    if multi_paper_mode:
+    # Summary or explicit section request targeting mentioned / follow-up paper(s):
+    # gather rich multi-section context across Abstract/Intro + Methods + Results + Conclusions!
+    summary_targets = mentioned_paper_ids or (focus_paper_ids if (is_summary or requested_section) else [])
+    if (is_summary or requested_section) and summary_targets and not is_comparative:
+        summary_evidence = _gather_summary_evidence(
+            query=retrieval_query,
+            paper_ids=summary_targets[:2],
+            requested_section=requested_section,
+        )
+        if summary_evidence:
+            top_ranked = summary_evidence
+    elif multi_paper_mode:
         relevant = _select_relevant_papers(
             top_ranked,
-            focus_paper_ids,
+            list(dict.fromkeys(mentioned_paper_ids + focus_paper_ids)),
             request.paper_ids,
             max_papers=6 if (is_comparative or focus_paper_ids) else 3,
         )
@@ -684,6 +978,48 @@ def query_literature(request: QueryRequest) -> QueryResponse:
             evidence = _gather_per_paper_evidence(retrieval_query, relevant, formula_mode=is_formula)
             if evidence:
                 top_ranked = evidence
+    elif mentioned_paper_ids:
+        # User named specific paper(s) (possibly with typos or casual phrasing) — ensure their best chunks are included
+        p_bm25 = bm25_index.search(query=retrieval_query, top_k=12, paper_ids=mentioned_paper_ids)
+        p_vec = vector_store.search(query=retrieval_query, top_k=12, paper_ids=mentioned_paper_ids)
+        p_ranked = reranker.fuse_and_rerank(
+            query=retrieval_query,
+            bm25_results=p_bm25,
+            vector_results=p_vec,
+            top_n=max(request.top_k, 6),
+        )
+        p_ranked = [c for c in p_ranked if not _is_boilerplate_chunk(c["chunk"])] or p_ranked
+        if p_ranked:
+            # Boost mentioned-paper chunks above threshold if they have real content
+            floor = settings.min_relevance_threshold + 0.12
+            top_ranked = [
+                {**c, "relevance_score": round(max(float(c.get("relevance_score", 0.0)), floor), 4)}
+                for c in p_ranked
+            ]
+        else:
+            fallback_summary = _gather_summary_evidence(retrieval_query, mentioned_paper_ids[:2])
+            if fallback_summary:
+                top_ranked = fallback_summary
+
+    # In General mode (or when a direct/history loose relation exists), promote genuinely related
+    # passages if strict cross-encoder scores dipped below threshold.
+    partial_grounding = False
+    top_score_now = max((float(c.get("relevance_score", 0.0)) for c in top_ranked), default=0.0)
+    is_general_mode = request.mode == "general"
+    is_conceptual_def = bool(CONCEPTUAL_DEFINITION_REGEX.match(request.query.strip()))
+    if top_score_now < settings.min_relevance_threshold or (is_general_mode and is_conceptual_def):
+        loose_evidence = _collect_loose_related_evidence(
+            query=retrieval_query,
+            bm25_hits=bm25_hits,
+            vector_hits=vector_hits,
+            history_paper_ids=focus_paper_ids,
+            paper_ids_filter=request.paper_ids,
+        )
+        if loose_evidence and (is_general_mode or top_score_now < settings.min_relevance_threshold):
+            if top_score_now < settings.min_relevance_threshold:
+                top_ranked = loose_evidence
+            partial_grounding = True
+
     t_retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t1 = time.perf_counter()
@@ -696,6 +1032,8 @@ def query_literature(request: QueryRequest) -> QueryResponse:
         history=history,
         retrieval_query=retrieval_query,
         loose_candidates=vector_hits[:12],
+        partial_grounding=partial_grounding,
+        mode=request.mode,
     )
     t_synthesis_ms = round((time.perf_counter() - t1) * 1000.0, 2)
 

@@ -591,19 +591,24 @@ def extract_bibliographic_metadata(
             )
             title_parts = [best_txt.strip("[]•\ufffd ")]
             title_line_idx = best_idx
-            # Join an immediately following continuation line if it shares the same large title font
-            if best_idx + 1 < len(line_entries):
-                next_txt, next_h = line_entries[best_idx + 1]
+            # Join up to 3 immediately following continuation lines sharing the same large title font
+            for cont_offset in range(1, 4):
+                if best_idx + cont_offset >= len(line_entries):
+                    break
+                next_txt, next_h = line_entries[best_idx + cont_offset]
+                joined_so_far = " ".join(title_parts)
                 if (
                     abs(next_h - best_h) <= max(1.5, best_h * 0.14)
-                    and len(next_txt) >= 4
-                    and len(title_parts[0]) + len(next_txt) <= 180
-                    and not next_txt.lower().startswith(("abstract", "authors:", "by "))
+                    and len(next_txt) >= 3
+                    and len(joined_so_far) + len(next_txt) <= 200
+                    and not next_txt.lower().startswith(("abstract", "authors:", "by ", "1.", "i."))
                     and "@" not in next_txt
                     and categorize_section_heading(next_txt) is None
                     and not _is_valid_author_name(next_txt.split(",")[0])
                 ):
                     title_parts.append(next_txt.strip("[]•\ufffd "))
+                else:
+                    break
             title = " ".join(title_parts)
 
     if not title:

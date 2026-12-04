@@ -10,6 +10,7 @@ from backend.core.prompts import (
     COMPARATIVE_PROMPT_EXTENSION,
     FORMULA_PROMPT_EXTENSION,
     REFUSAL_MESSAGE,
+    SYSTEM_GENERAL_PROMPT,
     SYSTEM_GROUNDING_PROMPT,
     generate_clarifying_refusal,
     generate_followup_suggestions,
@@ -30,20 +31,30 @@ def _has_query_overlap(query: str, ranked_candidates: List[Dict[str, Any]]) -> b
 
     min_overlap = 2 if len(query_tokens) >= 3 else 1
 
-    for cand in ranked_candidates[:3]:
+    for cand in ranked_candidates[:5]:
         chunk: TextChunk = cand["chunk"]
         chunk_tokens = set(
             tokenize_scientific_text(f"{chunk.paper_title or ''} {chunk.section} {chunk.text}")
         )
         overlap = query_tokens.intersection(chunk_tokens)
+        # Also allow close fuzzy token matches for minor typos (e.g. "idenitication" -> "identification")
+        fuzzy_hits = 0
+        if len(overlap) < min_overlap:
+            for qt in query_tokens - overlap:
+                if len(qt) >= 5 and any(
+                    abs(len(qt) - len(ct)) <= 2 and difflib.SequenceMatcher(None, qt, ct).ratio() >= 0.80
+                    for ct in chunk_tokens
+                ):
+                    fuzzy_hits += 1
+        effective_overlap = len(overlap) + fuzzy_hits
         score = float(cand.get("relevance_score", 0.0))
-        if len(overlap) >= min_overlap and score >= settings.min_relevance_threshold:
+        if effective_overlap >= min_overlap and score >= settings.min_relevance_threshold:
             return True
-        if len(overlap) >= 1 and score >= (settings.min_relevance_threshold + 0.15):
+        if effective_overlap >= 1 and score >= (settings.min_relevance_threshold + 0.10):
             return True
 
     top_score = float(ranked_candidates[0].get("relevance_score", 0.0))
-    return top_score >= (settings.min_relevance_threshold + 0.35)
+    return top_score >= (settings.min_relevance_threshold + 0.30)
 
 
 def build_citation_tokens(ranked_candidates: List[Dict[str, Any]]) -> List[CitationToken]:
@@ -309,6 +320,42 @@ def _verify_and_repair_inline_citations(
     return repaired_text, combined_citations
 
 
+def _move_citations_outside_math(text: str) -> str:
+    """Move any [paper_id, Page X] or [Page X] citations out of $$...$$ and $...$ blocks so KaTeX renders cleanly."""
+    if not text or "[" not in text:
+        return text
+
+    cit_token_re = re.compile(
+        r"\s*\[(?:(?:paper_[\w-]+,\s*)?(?:Pages?|p\.?)\s*\d+(?:\s*[-–,]\s*(?:Pages?|p\.?)?\s*\d+)*\s*;?)+\]",
+        re.IGNORECASE,
+    )
+
+    def _fix_display(match: "re.Match[str]") -> str:
+        inner = match.group(1)
+        found = cit_token_re.findall(inner)
+        if not found:
+            return match.group(0)
+        clean_inner = cit_token_re.sub("", inner).strip()
+        cits_str = " ".join(c.strip() for c in found)
+        return f"$$\n{clean_inner}\n$$ {cits_str}"
+
+    # Fix $$ ... $$ display math blocks first
+    text = re.sub(r"\$\$([\s\S]+?)\$\$", _fix_display, text)
+
+    def _fix_inline(match: "re.Match[str]") -> str:
+        inner = match.group(1)
+        found = cit_token_re.findall(inner)
+        if not found:
+            return match.group(0)
+        clean_inner = cit_token_re.sub("", inner).strip()
+        cits_str = " ".join(c.strip() for c in found)
+        return f"${clean_inner}$ {cits_str}"
+
+    # Fix single-line $ ... $ inline math blocks
+    text = re.sub(r"(?<!\$)\$([^$\n]+?)\$(?!\$)", _fix_inline, text)
+    return text
+
+
 class GroundedGenerator:
     """Executes strictly grounded answer synthesis with zero-hallucination guardrails."""
 
@@ -318,10 +365,15 @@ class GroundedGenerator:
     ) -> None:
         self._llm_callable = llm_callable
 
-    def _call_gemini(self, prompt: str, api_key: str) -> Tuple[str, str]:
+    def _call_gemini(
+        self,
+        prompt: str,
+        api_key: str,
+        system_prompt: str = SYSTEM_GROUNDING_PROMPT,
+    ) -> Tuple[str, str]:
         """Invoke Google Gemini REST API with temperature=0.0 for deterministic grounded generation."""
         if self._llm_callable is not None:
-            return self._llm_callable(SYSTEM_GROUNDING_PROMPT, prompt, api_key), settings.gemini_model
+            return self._llm_callable(system_prompt, prompt, api_key), settings.gemini_model
 
         candidate_models = [
             "gemini-flash-lite-latest",
@@ -333,7 +385,7 @@ class GroundedGenerator:
 
         payload = {
             "systemInstruction": {
-                "parts": [{"text": SYSTEM_GROUNDING_PROMPT}],
+                "parts": [{"text": system_prompt}],
             },
             "contents": [
                 {
@@ -397,6 +449,90 @@ class GroundedGenerator:
             return ""
         return ""
 
+    def _generate_marked_ungrounded_supplement(
+        self,
+        query: str,
+        api_key: str,
+        related_titles: Optional[List[str]] = None,
+    ) -> str:
+        """Generate a concise general-knowledge answer wrapped cleanly in {{ungrounded}}...{{/ungrounded}}."""
+        if not api_key or api_key == "LOCAL_FALLBACK":
+            return ""
+        rel_note = (
+            f"The user's library contains papers such as: {', '.join(related_titles[:3])}. "
+            if related_titles
+            else ""
+        )
+        prompt = (
+            f"{rel_note}"
+            f"The user asked: \"{query}\"\n"
+            "This question is not explicitly answered in the uploaded PDFs. "
+            "Provide a clear, concise, helpful answer (2-4 sentences) from general knowledge, "
+            "and briefly mention any loose connection to the listed papers if relevant. "
+            "Do NOT include any citation brackets like [paper_id, Page X] or raw HTML tags."
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 450},
+        }
+        models = list(dict.fromkeys(["gemini-flash-lite-latest", settings.gemini_model]))
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                for model_name in models:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                    try:
+                        resp = client.post(url, params={"key": api_key}, json=payload)
+                    except Exception:
+                        continue
+                    if resp.status_code != 200:
+                        continue
+                    parts = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    text_out = "".join(p.get("text", "") for p in parts if "text" in p).strip()
+                    if text_out and len(text_out) >= 20:
+                        # Strip any accidental citation tags or nested markers and wrap every paragraph cleanly
+                        cleaned = re.sub(r"\{\{/?ungrounded\}\}", "", text_out).strip()
+                        paras = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
+                        return "\n\n".join(f"{{{{ungrounded}}}}{p}{{{{/ungrounded}}}}" for p in paras)
+        except Exception:
+            return ""
+        return ""
+
+    def _refusal_with_optional_ungrounded(
+        self,
+        query: str,
+        history: Optional[List[Any]],
+        ranked_candidates: List[Dict[str, Any]],
+        loose_candidates: Optional[List[Dict[str, Any]]],
+        effective_api_key: str,
+        prefer_extractive: bool,
+        mode: str = "grounded",
+    ) -> Dict[str, Any]:
+        """Build refusal with verified follow-ups; in 'general' mode also add a marked {{ungrounded}} answer."""
+        refusal = generate_clarifying_refusal(
+            query,
+            history=history,
+            ranked_candidates=ranked_candidates,
+            loose_candidates=loose_candidates,
+        )
+        # Strict Grounded mode NEVER includes ungrounded general knowledge!
+        if mode != "general":
+            return refusal
+
+        if effective_api_key and not prefer_extractive and self._llm_callable is None:
+            related_titles = []
+            for cand in (loose_candidates or ranked_candidates or [])[:4]:
+                ch = cand.get("chunk")
+                if ch and getattr(ch, "paper_title", None) and ch.paper_title not in related_titles:
+                    related_titles.append(ch.paper_title)
+            ungrounded_block = self._generate_marked_ungrounded_supplement(
+                query=query,
+                api_key=effective_api_key,
+                related_titles=related_titles,
+            )
+            if ungrounded_block:
+                refusal["answer"] = ungrounded_block
+        return refusal
+
     def generate(
         self,
         query: str,
@@ -408,15 +544,27 @@ class GroundedGenerator:
         history: Optional[List[Any]] = None,
         retrieval_query: Optional[str] = None,
         loose_candidates: Optional[List[Dict[str, Any]]] = None,
+        partial_grounding: bool = False,
+        mode: str = "grounded",
     ) -> Dict[str, Any]:
-        """Generate a grounded answer and return status, answer, citations, and model_used."""
+        """Generate an answer in 'grounded' (paper-only) or 'general' (hybrid with highlighted ungrounded spans) mode."""
+        effective_mode = "general" if mode == "general" else "grounded"
+        if api_key_override and api_key_override.strip() == "LOCAL_FALLBACK":
+            prefer_extractive = True
+            effective_api_key = ""
+        else:
+            effective_api_key = (api_key_override or settings.gemini_api_key or "").strip()
+
         guard_query = retrieval_query or query
-        if not ranked_candidates or not _has_query_overlap(guard_query, ranked_candidates):
-            return generate_clarifying_refusal(
+        if not ranked_candidates or (not partial_grounding and not _has_query_overlap(guard_query, ranked_candidates)):
+            return self._refusal_with_optional_ungrounded(
                 query,
                 history=history,
                 ranked_candidates=ranked_candidates,
                 loose_candidates=loose_candidates,
+                effective_api_key=effective_api_key,
+                prefer_extractive=prefer_extractive,
+                mode=effective_mode,
             )
 
         valid_candidates = [
@@ -425,19 +573,17 @@ class GroundedGenerator:
             if float(c.get("relevance_score", 0.0)) >= settings.min_relevance_threshold
         ]
         if not valid_candidates:
-            return generate_clarifying_refusal(
+            return self._refusal_with_optional_ungrounded(
                 query,
                 history=history,
                 ranked_candidates=ranked_candidates,
                 loose_candidates=loose_candidates,
+                effective_api_key=effective_api_key,
+                prefer_extractive=prefer_extractive,
+                mode=effective_mode,
             )
 
         citations = build_citation_tokens(valid_candidates)
-        if api_key_override and api_key_override.strip() == "LOCAL_FALLBACK":
-            prefer_extractive = True
-            effective_api_key = ""
-        else:
-            effective_api_key = (api_key_override or settings.gemini_api_key or "").strip()
 
         if effective_api_key and not prefer_extractive:
             # Group passages by paper so the model can contrast papers side by side
@@ -460,19 +606,36 @@ class GroundedGenerator:
             if formula_mode:
                 instruction = (
                     "Output ONLY the governing equations of each paper's model: one short heading per paper, then "
-                    "the reconstructed LaTeX display equations (including the definition of the interaction weights "
-                    "a_ij and any delay term), each followed by its citation and a single compact line defining new "
-                    "symbols. No introduction, no comparison table, no prose summary unless the user asked for it. "
-                    "Cite [paper_id, Page X] for every equation:"
+                    "the reconstructed LaTeX display equations ($$...$$ on its own line, placing the citation AFTER "
+                    "the closing $$), each followed by a single compact line defining new symbols. No introduction, "
+                    "no comparison table, no prose summary unless the user asked for it. Cite [paper_id, Page X] for every equation:"
                 )
             elif comparative and len(by_paper) > 1:
                 instruction = (
-                    "Compare the papers above: describe each paper's model/approach (include its key equations, "
-                    "reconstructed in LaTeX), then explicitly list the differences (and similarities) you can infer "
-                    "from the passages. Cite [paper_id, Page X] for every claim:"
+                    "Compare the papers above: describe each paper's model/approach (include its key equations "
+                    "in LaTeX with citations AFTER the closing $$), then explicitly list the differences and similarities "
+                    "you can infer from the passages. Cite [paper_id, Page X] for every claim:"
+                )
+            elif effective_mode == "general" and partial_grounding:
+                instruction = (
+                    "Answer the user's question directly and clearly. Wrap EVERY explanation, definition, or fact "
+                    "that comes from general knowledge (not explicitly stated in the excerpts) inside "
+                    "{{ungrounded}}...{{/ungrounded}} markers. Also include a grounded example or connection from "
+                    "the relevant uploaded paper(s) above, citing [paper_id, Page X] (placed AFTER any closing $$):"
+                )
+            elif effective_mode == "general":
+                instruction = (
+                    "Provide a thorough, well-structured answer. Prioritize and cite [paper_id, Page X] for every "
+                    "fact supported by the passages (placing citations AFTER any closing $$). If the user asks for "
+                    "a general definition or background concept not explicitly stated in the passages, provide it "
+                    "wrapped strictly inside {{ungrounded}}...{{/ungrounded}} markers:"
                 )
             else:
-                instruction = "Provide a concise, grounded answer citing [paper_id, Page X] for every claim:"
+                instruction = (
+                    "Provide a concise, strictly grounded answer using ONLY the passages above. "
+                    "Cite [paper_id, Page X] for every claim (placing citations AFTER any closing $$). "
+                    "Do NOT include any outside or ungrounded knowledge:"
+                )
 
             history_block = ""
             if history:
@@ -498,8 +661,15 @@ class GroundedGenerator:
                 + f"\n\nUSER QUESTION: {query}{resolved}\n\n"
                 + instruction
             )
+            active_system_prompt = (
+                SYSTEM_GENERAL_PROMPT if effective_mode == "general" else SYSTEM_GROUNDING_PROMPT
+            )
             try:
-                llm_text, used_model_name = self._call_gemini(user_prompt, effective_api_key)
+                llm_text, used_model_name = self._call_gemini(
+                    user_prompt,
+                    effective_api_key,
+                    system_prompt=active_system_prompt,
+                )
                 llm_lower = llm_text.lower()
                 is_refusal = (
                     "insufficient evidence" in llm_lower
@@ -508,26 +678,29 @@ class GroundedGenerator:
                 )
                 if is_refusal:
                     top_score = float(valid_candidates[0].get("relevance_score", 0.0)) if valid_candidates else 0.0
-                    if top_score < (settings.min_relevance_threshold + 0.25):
-                        clarification = generate_clarifying_refusal(
+                    if top_score < (settings.min_relevance_threshold + 0.25) or effective_mode == "grounded":
+                        clarification = self._refusal_with_optional_ungrounded(
                             query,
                             history=history,
                             ranked_candidates=valid_candidates,
                             loose_candidates=loose_candidates,
+                            effective_api_key=effective_api_key,
+                            prefer_extractive=prefer_extractive,
+                            mode=effective_mode,
                         )
                         clarification["model_used"] = used_model_name
-                        # If Gemini provided a helpful partial explanation alongside the refusal, keep it clean without duplicating chips
-                        if len(llm_text.strip()) > 100 and "insufficient evidence" not in llm_lower[:90]:
-                            clarification["answer"] = (
-                                f"{llm_text.strip()}\n\nTry one of the grounded follow-up questions below:"
-                            )
                         return clarification
                     # Strong evidence present in valid candidates; proceed to extractive synthesis fallback
                 valid_paper_ids = {c.paper_id for c in citations}
                 has_valid_citation = any(pid in llm_text for pid in valid_paper_ids)
-                if llm_text and has_valid_citation:
+                has_ungrounded_block = "{{ungrounded}}" in llm_text.lower()
+                if llm_text and (has_valid_citation or (effective_mode == "general" and has_ungrounded_block)):
+                    if effective_mode == "grounded":
+                        # Strict grounded mode must never emit ungrounded markers
+                        llm_text = re.sub(r"\{\{/?ungrounded\}\}", "", llm_text)
                     llm_text = _repair_bare_page_citations(llm_text, valid_paper_ids)
                     llm_text, all_verified_citations = _verify_and_repair_inline_citations(llm_text, citations)
+                    llm_text = _move_citations_outside_math(llm_text)
                     # Only list sources the answer actually cites (paper_id + page), not every passage sent
                     cited_pairs = set()
                     for m in re.finditer(r"\[([^\]]+)\]", llm_text):
@@ -541,10 +714,10 @@ class GroundedGenerator:
                             for n in nums:
                                 cited_pairs.add((pm.group(1), n))
                     used = [c for c in all_verified_citations if (c.paper_id, c.page) in cited_pairs]
-                    final_cits = used or all_verified_citations
+                    final_cits = used if has_valid_citation else []
                     followups = generate_followup_suggestions(
                         query=query,
-                        cited_paper_ids=[c.paper_id for c in final_cits],
+                        cited_paper_ids=[c.paper_id for c in (final_cits or all_verified_citations)],
                         history=history,
                         loose_candidates=loose_candidates,
                         limit=3,
@@ -561,11 +734,14 @@ class GroundedGenerator:
 
         extractive_answer = extractive_fallback_synthesis(query, valid_candidates)
         if "insufficient evidence" in extractive_answer.lower() or len(extractive_answer.strip()) < 30:
-            return generate_clarifying_refusal(
+            return self._refusal_with_optional_ungrounded(
                 query,
                 history=history,
                 ranked_candidates=valid_candidates,
                 loose_candidates=loose_candidates,
+                effective_api_key=effective_api_key,
+                prefer_extractive=prefer_extractive,
+                mode=effective_mode,
             )
 
         followups = generate_followup_suggestions(
