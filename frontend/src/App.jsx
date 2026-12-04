@@ -21,6 +21,8 @@ export default function App() {
   const [activePaper, setActivePaper] = useState(null)
   const [activeCitation, setActiveCitation] = useState(null)
   const [messages, setMessages] = useState([])
+  // Chat grounding mode: 'general' (hybrid with highlighted ungrounded info) | 'grounded' (paper-only strict)
+  const [chatMode, setChatMode] = useState('general')
   const [isLoading, setIsLoading] = useState(false)
   const [isWorkspaceLoading, setIsWorkspaceLoading] = useState(true)
   const [health, setHealth] = useState(null)
@@ -99,6 +101,7 @@ export default function App() {
         topK: 5,
         paperIds: filterIds,
         history,
+        mode: chatMode,
       })
 
       const assistantMsg = {
@@ -289,6 +292,8 @@ export default function App() {
             onSelectCitation={handleSelectCitation}
             activeCitation={activeCitation}
             selectedPaperIds={selectedPaperIds}
+            chatMode={chatMode}
+            onChangeChatMode={setChatMode}
           />
         </div>
         <div className="lg:col-span-7 h-full min-h-0 overflow-hidden relative">

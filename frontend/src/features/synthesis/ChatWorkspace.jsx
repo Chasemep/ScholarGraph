@@ -10,6 +10,8 @@ export default function ChatWorkspace({
   onSelectCitation,
   activeCitation,
   selectedPaperIds = [],
+  chatMode = 'general',
+  onChangeChatMode,
 }) {
   const [input, setInput] = useState('')
 
@@ -65,6 +67,8 @@ export default function ChatWorkspace({
         onSubmit={handleSubmit}
         isLoading={isLoading}
         selectedPaperIds={selectedPaperIds}
+        chatMode={chatMode}
+        onChangeChatMode={onChangeChatMode}
       />
     </div>
   )

@@ -2,8 +2,48 @@ import React from 'react'
 import { renderMathSegment } from '../../utils/mathRenderer'
 
 /**
+ * Moves any inline [paper_id, Page X] citations accidentally placed inside $$...$$ display math
+ * outside the closing $$ so KaTeX display math never gets split in half by CITATION_REGEX.
+ */
+function moveCitationsOutsideDisplayMath(rawContent) {
+  if (!rawContent || !rawContent.includes('$$')) return rawContent
+  const citRe = /\s*\[(?:(?:paper_[a-zA-Z0-9_-]+,\s*)?(?:Pages?|p\.?)\s*\d+(?:\s*[-–,]\s*(?:Pages?|p\.?)?\s*\d+)*\s*;?)+\]/gi
+  return rawContent.replace(/\$\$([\s\S]+?)\$\$/g, (full, inner) => {
+    const found = inner.match(citRe)
+    if (!found) return full
+    const cleanInner = inner.replace(citRe, '').trim()
+    return `$$\n${cleanInner}\n$$ ${found.map((c) => c.trim()).join(' ')}`
+  })
+}
+
+/**
+ * Normalizes multiline {{ungrounded}}...{{/ungrounded}} blocks so that markdown block
+ * splitting (headings, lists, paragraphs) preserves ungrounded highlighting on every line.
+ */
+function normalizeUngroundedBlocks(rawContent) {
+  if (!rawContent) return rawContent
+  const mathSafe = moveCitationsOutsideDisplayMath(rawContent)
+  if (!mathSafe.includes('{{ungrounded}}')) return mathSafe
+  return mathSafe.replace(/\{\{ungrounded\}\}([\s\S]*?)\{\{\/ungrounded\}\}/gi, (_m, inner) => {
+    return inner
+      .split('\n')
+      .map((line) => {
+        const trimmed = line.trim()
+        if (!trimmed) return line
+        // Preserve leading markdown heading or bullet markers outside the inline span
+        const prefixMatch = line.match(/^(\s*(?:#{1,4}\s+|[*\-•]\s+|\d+\.\s+))(.*)$/)
+        if (prefixMatch) {
+          return `${prefixMatch[1]}{{ungrounded}}${prefixMatch[2].trim()}{{/ungrounded}}`
+        }
+        return `{{ungrounded}}${line}{{/ungrounded}}`
+      })
+      .join('\n')
+  })
+}
+
+/**
  * Parses markdown into structured semantic blocks (Headings, Tables, Lists, Rules, Paragraphs)
- * while delegating inline math ($...$, $$...$$) and citation tokens to renderMathSegment and buttons.
+ * while delegating inline math ($...$, $$...$$), ungrounded spans, and citation tokens to renderers.
  */
 export function MarkdownBlockRenderer({
   content = '',
@@ -13,8 +53,11 @@ export function MarkdownBlockRenderer({
 }) {
   if (!content) return null
 
+  const hasUngrounded = /\{\{ungrounded\}\}/i.test(content)
+  const normalizedContent = normalizeUngroundedBlocks(content)
+
   // Pre-split the text into raw line groups
-  const lines = content.split('\n')
+  const lines = normalizedContent.split('\n')
   const blocks = []
   let i = 0
 
@@ -244,15 +287,94 @@ export function MarkdownBlockRenderer({
           </div>
         )
       })}
+
+      {hasUngrounded && (
+        <div className="mt-2 pt-2 border-t border-amber-500/15 flex items-center gap-2 text-[11px] text-[#a1a1aa]">
+          <span className="inline-block w-2.5 h-2.5 rounded-sm bg-amber-400/20 border border-amber-400/30 shrink-0" />
+          <span>
+            Subtle amber highlights indicate <strong className="text-amber-200/90 font-medium">ungrounded</strong> general knowledge not explicitly stated in your uploaded PDFs — hover any highlighted text for details.
+          </span>
+        </div>
+      )}
     </div>
   )
 }
 
 /**
- * Parses inline citations within an arbitrary block text slice, creating
- * clickable citation badges and running the remainder through renderMathSegment.
+ * Splits a text slice on {{ungrounded}}...{{/ungrounded}} markers, wrapping ungrounded segments
+ * in a clearly highlighted amber span with an interactive hover tooltip stating "Ungrounded".
+ */
+function renderWithUngroundedHighlights(
+  textSlice,
+  citations,
+  onSelectCitation,
+  registerPaperId,
+  prefixKey
+) {
+  if (!textSlice) return null
+  if (!/\{\{ungrounded\}\}/i.test(textSlice)) {
+    return renderCitationsAndMath(textSlice, citations, onSelectCitation, registerPaperId, prefixKey)
+  }
+
+  const UNGROUNDED_RE = /\{\{ungrounded\}\}([\s\S]*?)\{\{\/ungrounded\}\}/gi
+  const out = []
+  let lastIdx = 0
+  let m
+
+  while ((m = UNGROUNDED_RE.exec(textSlice)) !== null) {
+    if (m.index > lastIdx) {
+      const before = textSlice.slice(lastIdx, m.index)
+      out.push(
+        <React.Fragment key={`${prefixKey}-ug-pre-${lastIdx}`}>
+          {renderCitationsAndMath(before, citations, onSelectCitation, registerPaperId, `${prefixKey}-ug-pre-${lastIdx}`)}
+        </React.Fragment>
+      )
+    }
+    const ungroundedText = m[1]
+    out.push(
+      <span
+        key={`${prefixKey}-ug-${m.index}`}
+        data-testid="ungrounded-highlight"
+        title="Ungrounded: not explicitly stated in your uploaded PDFs"
+        className="relative group inline bg-amber-400/[0.08] hover:bg-amber-400/[0.16] text-[#e4e4e7] px-1 py-0.5 rounded-sm transition-colors cursor-help"
+      >
+        {renderMathSegment(ungroundedText, `${prefixKey}-ug-math-${m.index}`)}
+        <span
+          role="tooltip"
+          className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 z-50 w-max max-w-[260px] px-2.5 py-1 rounded-md bg-[#18181b] border border-amber-400/60 text-amber-200 text-[11px] font-medium shadow-xl whitespace-normal text-center leading-snug"
+        >
+          Ungrounded — not explicitly stated in your uploaded PDFs
+        </span>
+      </span>
+    )
+    lastIdx = UNGROUNDED_RE.lastIndex
+  }
+
+  if (lastIdx < textSlice.length) {
+    const tail = textSlice.slice(lastIdx)
+    out.push(
+      <React.Fragment key={`${prefixKey}-ug-tail-${lastIdx}`}>
+        {renderCitationsAndMath(tail, citations, onSelectCitation, registerPaperId, `${prefixKey}-ug-tail-${lastIdx}`)}
+      </React.Fragment>
+    )
+  }
+  return out
+}
+
+/**
+ * Parses inline ungrounded markers and citations within an arbitrary block text slice.
  */
 function renderInlineSegmentWithCitations(
+  textSlice,
+  citations = [],
+  onSelectCitation,
+  registerPaperId,
+  prefixKey
+) {
+  return renderWithUngroundedHighlights(textSlice, citations, onSelectCitation, registerPaperId, prefixKey)
+}
+
+function renderCitationsAndMath(
   textSlice,
   citations = [],
   onSelectCitation,

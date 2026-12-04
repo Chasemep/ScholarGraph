@@ -37,6 +37,10 @@ class QueryRequest(BaseModel):
     history: List[ConversationTurn] = Field(
         default_factory=list, description="Recent conversation turns (oldest first) for follow-up resolution"
     )
+    mode: Literal["grounded", "general"] = Field(
+        default="grounded",
+        description="Chat mode: 'grounded' uses uploaded paper evidence only; 'general' answers any question with ungrounded spans highlighted.",
+    )
 
 
 class QueryResponse(BaseModel):

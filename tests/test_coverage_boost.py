@@ -71,6 +71,8 @@ def test_has_query_overlap():
 
 
 def test_generate_clarifying_refusal():
+    from backend.api.query_routes import ensure_corpus_indexed
+    ensure_corpus_indexed()
     # Without history: should produce concrete, executable paper-grounded questions (never meta-clarifications!)
     res = generate_clarifying_refusal("What is the difference between the models?")
     assert res["status"] == "insufficient_context"
@@ -205,3 +207,217 @@ def test_api_delete_document_endpoints():
     assert del_res.status_code == 200
     assert del_res.json()["deleted"] is True
     assert del_res.json()["paper_id"] == "paper_temp_test_del"
+
+
+def test_vector_store_hnsw_reset_and_compaction_recovery():
+    """Verify ChromaDB collection reset, HNSW compaction detection, and self-healing recovery."""
+    import tempfile
+    from pathlib import Path
+    from backend.rag.vector_store import VectorStoreManager
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        vs = VectorStoreManager(
+            persist_dir=Path(td),
+            collection_name="test_hnsw_recovery",
+            embedding_fn=lambda texts: [[0.1] * 384 for _ in texts],
+        )
+        assert vs.is_compaction_or_hnsw_error(
+            RuntimeError("Error in compaction: Failed to apply logs to the hnsw segment writer")
+        )
+        assert vs.is_compaction_or_hnsw_error(ValueError("unrelated parse error")) is False
+
+        chunks = [
+            _make_dummy_chunk(f"p1_c{i}", "p1", f"Transformer self-attention layer block {i}.", page=1)
+            for i in range(4)
+        ]
+        assert vs.index_chunks(chunks) == 4
+        assert vs.count() == 4
+
+        # Reset collection cleanly
+        vs.reset_collection()
+        assert vs.count() == 0
+
+        # Recover and re-index all chunks
+        assert vs.recover_and_reindex(chunks) == 4
+        assert vs.count() == 4
+        hits = vs.search("self-attention layer", top_k=2, paper_ids=["p1"])
+        assert len(hits) >= 1
+
+        # Simulate stale collection handle / HNSW error on delete_collection fallback path
+        with patch.object(vs.client, "delete_collection", side_effect=RuntimeError("Error in compaction")):
+            vs.reset_collection()
+        assert vs.count() == 0
+        assert vs.recover_and_reindex([]) == 0
+
+
+def test_inline_citation_verification_math_relocation_and_chat_modes():
+    """Verify _verify_and_repair_inline_citations, _move_citations_outside_math, and General vs Paper-Only modes."""
+    from backend.rag.generator import (
+        _move_citations_outside_math,
+        _verify_and_repair_inline_citations,
+    )
+    from backend.models.rag import CitationToken
+
+    # 1. Move inline citations placed inside $$...$$ and $...$ outside the delimiters
+    raw_math = r"Equation: $$ \frac{dx_i}{dt} = v_i(t) [paper_a, Page 2] [paper_a, Page 3] $$ and inline $a_{ij} [paper_a, Page 4]$."
+    fixed_math = _move_citations_outside_math(raw_math)
+    assert "[paper_a, Page 2]" not in fixed_math.split("$$")[1]
+    assert "$$ [paper_a, Page 2] [paper_a, Page 3]" in fixed_math
+    assert "$a_{ij}$ [paper_a, Page 4]" in fixed_math
+
+    # 2. Verify & repair hallucinated page number + fuzzy paper_id typo
+    cits = [
+        CitationToken(
+            paper_id="paper_vaswani2017",
+            paper_title="Attention Is All You Need",
+            page=1,
+            bbox=BoundingBox(page=1, x=0.1, y=0.2, width=0.5, height=0.1),
+            chunk_id="paper_vaswani2017_c0",
+            section="Abstract",
+            snippet="We propose the Transformer based solely on attention mechanisms.",
+            relevance_score=0.9,
+        )
+    ]
+    bad_text = "The Transformer uses attention [paper_vaswani2018, Page 99]."
+    repaired, combined = _verify_and_repair_inline_citations(bad_text, cits)
+    assert "paper_vaswani2017" in repaired
+    assert "Page 99" not in repaired
+    assert len(combined) >= 1
+
+    # 3. General mode with mocked Gemini response containing {{ungrounded}} + paper citation
+    cand = {"chunk": _make_dummy_chunk("c1", "paper_vaswani2017", "Multi-head attention computes parallel projections.", page=3), "relevance_score": 0.85}
+    mock_llm_resp = MagicMock()
+    mock_llm_resp.status_code = 200
+    mock_llm_resp.json.return_value = {
+        "candidates": [{
+            "content": {
+                "parts": [{
+                    "text": "{{ungrounded}}A differential equation relates a function to its derivatives.{{/ungrounded}} Transformers use multi-head attention [paper_vaswani2017, Page 3]."
+                }]
+            }
+        }]
+    }
+    gen = GroundedGenerator()
+    with patch("httpx.Client.post", return_value=mock_llm_resp):
+        gen_out = gen.generate(
+            query="What is a differential equation?",
+            ranked_candidates=[cand],
+            api_key_override="fake_key",
+            mode="general",
+            partial_grounding=True,
+        )
+        assert gen_out["status"] == "success"
+        assert "{{ungrounded}}" in gen_out["answer"]
+
+        # Same response in strict 'grounded' mode strips {{ungrounded}} markers
+        strict_out = gen.generate(
+            query="How does multi-head attention work?",
+            ranked_candidates=[cand],
+            api_key_override="fake_key",
+            mode="grounded",
+        )
+        assert strict_out["status"] == "success"
+        assert "{{ungrounded}}" not in strict_out["answer"]
+
+    # 4. General mode ungrounded supplement on OOS refusal vs strict Paper-Only refusal
+    mock_ug_resp = MagicMock()
+    mock_ug_resp.status_code = 200
+    mock_ug_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": "Croissants are laminated yeast pastries folded with cold butter."}]}}]
+    }
+    with patch("httpx.Client.post", return_value=mock_ug_resp):
+        oos_general = gen.generate(
+            query="How do you bake French croissants?",
+            ranked_candidates=[],
+            api_key_override="fake_key",
+            mode="general",
+        )
+        assert oos_general["status"] == "insufficient_context"
+        assert "{{ungrounded}}" in oos_general["answer"]
+
+        oos_grounded = gen.generate(
+            query="How do you bake French croissants?",
+            ranked_candidates=[],
+            api_key_override="fake_key",
+            mode="grounded",
+        )
+        assert oos_grounded["status"] == "insufficient_context"
+        assert "{{ungrounded}}" not in oos_grounded["answer"]
+
+
+def test_fuzzy_paper_detection_summary_and_loose_relation_helpers():
+    """Verify typo-tolerant paper matching, summary/section detection, loose evidence, and follow-up helpers."""
+    from backend.api.query_routes import (
+        _collect_loose_related_evidence,
+        _detect_mentioned_papers,
+        _detect_requested_section,
+        _gather_summary_evidence,
+        _is_summary_query,
+    )
+    from backend.core.prompts import _clean_display_title, generate_followup_suggestions
+    from backend.models.paper import PaperMetadata
+    from backend.parsers.pdf_parser import _is_page1_title_or_boilerplate_block
+
+    papers = [
+        PaperMetadata(
+            id="paper_quadrotor_uav",
+            title="System Identification and Controller Optimization of a Quadrotor Unmanned Aerial Vehicle (Wei, 2017)",
+            authors=["Wei Wei"],
+            year=2017,
+            filepath="quad.pdf",
+            total_pages=10,
+        ),
+        PaperMetadata(
+            id="paper_brain_porn",
+            title="Your Brain on Porn: Internet Pornography and the Emerging Science of Addiction (Wilson, 2019)",
+            authors=["Gary Wilson"],
+            year=2019,
+            filepath="brain.pdf",
+            total_pages=120,
+        ),
+    ]
+    # Typo tolerance: "idenitication" -> "identification"
+    assert "paper_quadrotor_uav" in _detect_mentioned_papers(
+        "Summarize system idenitication and controller optimization paper", papers
+    )
+    assert "paper_brain_porn" in _detect_mentioned_papers("summarize Your Brain on Porn", papers)
+    assert _is_summary_query("summarize this paper in more detail") is True
+    assert _is_formula_query("what is a differential equation?") is False
+    assert _detect_requested_section("theres literally a conclusions section") == "conclusion"
+    assert _detect_requested_section("show me the experimental results") == "results"
+
+    # Loose-related evidence promotion (realistic 2-sentence body chunk)
+    pid_chunk = _make_dummy_chunk(
+        "q_c1",
+        "paper_quadrotor_uav",
+        "The quadrotor UAV uses a dual PID controller implemented in Simulink to stabilize hover flight. Along the lateral axis, the attitude PID controller computes roll rate commands from attitude error.",
+        page=5,
+    )
+    loose = _collect_loose_related_evidence(
+        query="Explain what a PID controller is",
+        bm25_hits=[{"chunk": pid_chunk, "score": 4.2}],
+        vector_hits=[{"chunk": pid_chunk, "score": 0.48}],
+        history_paper_ids=[],
+    )
+    assert len(loose) == 1 and loose[0]["chunk"].paper_id == "paper_quadrotor_uav"
+
+    # Clean display title & Page-1 boilerplate detection
+    assert _clean_display_title("ON SELF-ORGANIZED DYNAMICS WITH FINITE SPEED OF (DELAY, 2026)") == "ON SELF-ORGANIZED DYNAMICS WITH FINITE SPEED"
+    assert _is_page1_title_or_boilerplate_block(
+        "Provided proper attribution is provided, Google hereby grants permission to reproduce.",
+        [{"top": 40.0}],
+        792.0,
+        "Attention Is All You Need",
+    ) is True
+
+    # Summary evidence & follow-up generation against seeded DB
+    from backend.api.query_routes import ensure_corpus_indexed
+    from backend.storage.db import db
+    if not db.list_papers():
+        ensure_corpus_indexed(force_reingest=True)
+    else:
+        ensure_corpus_indexed()
+    summary_ev = _gather_summary_evidence("summarize attention paper", ["paper_vaswani2017"], requested_section="conclusion")
+    assert len(summary_ev) >= 1
+    fups = generate_followup_suggestions("How does FlashAttention work?", ["paper_dao2022"], limit=3)
+    assert len(fups) >= 1

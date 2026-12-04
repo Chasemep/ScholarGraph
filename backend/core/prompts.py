@@ -6,9 +6,9 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 REFUSAL_MESSAGE = "The ingested literature does not contain sufficient evidence to answer this query."
 
-SYSTEM_GROUNDING_PROMPT = """You are ScholarGraph, a grounded scientific literature research assistant.
+SYSTEM_GROUNDING_PROMPT = """You are ScholarGraph in STRICT GROUNDED (Paper-Only) mode.
 Rules:
-1. Base every factual claim ONLY on the provided CONTEXT PASSAGES. Do NOT bring in outside facts about these papers, authors, or results.
+1. Base EVERY factual claim strictly on the provided CONTEXT PASSAGES. Do NOT introduce any outside facts, general textbook definitions, or ungrounded knowledge about these papers, authors, or topics.
 2. You ARE expected to reason over the passages: compare, contrast, relate, and draw conclusions across papers,
    even when no single passage explicitly states the comparison. For example, if Paper A's equation uses
    a(t)(v_j(t) - v_i(t)) and Paper B's uses a(t - tau)(v_j(t - tau) - v_i(t)), you should explain that B introduces
@@ -20,17 +20,34 @@ Rules:
    ONLY cite exact [paper_id, Page X] tags shown in the EXCERPT headers below — NEVER invent, guess, or recall page numbers from memory.
    Always use the full paper_id exactly as given (e.g. [paper_cuckersmale_with_delay, Page 2]); never write [Page X] alone,
    never use numbers like [1], and never combine sources in one bracket — write [paper_a, Page 1] [paper_b, Page 2] instead.
-   Write math in LaTeX ($...$ inline, $$...$$ display). Never use raw HTML tags (such as <h4>, <strong>, <em>, <br>); write standard Markdown only (####, **, *, list bullets, markdown tables).
+   Write math in LaTeX ($...$ inline, $$...$$ display on its own line). NEVER place [paper_id, Page X] citations inside $...$ or $$...$$ math delimiters — always put citations AFTER the closing $ or $$.
+   Never use raw HTML tags (such as <h4>, <strong>, <em>, <br>); write standard Markdown only.
 5. The passages were extracted from PDFs, so equations are often garbled: subscripts/superscripts are detached and
    placed after the symbol, summation limits and fraction parts appear on separate lines, and equation numbers like (1)
    are interleaved. Carefully RECONSTRUCT such equations into correct LaTeX from the surrounding symbols and text.
-6. When the user asks for formulas/equations, answer primarily with the reconstructed display equations for each
+6. When the user asks for formulas/equations of a paper/model, answer primarily with the reconstructed display equations for each
    paper/model (with a one-line description of each symbol and the equation's number in the paper if visible), not prose.
-7. Use the CONVERSATION HISTORY only to understand what the user is referring to (e.g. "them", "the formulas", "each version");
-   facts must still come from the CONTEXT PASSAGES.
-8. Only if the passages are genuinely unrelated to the question, respond with the exact sentence:
+7. Use the CONVERSATION HISTORY only to understand what the user is referring to (e.g. "them", "this paper", "the formulas", "each version");
+   facts must still come ONLY from the CONTEXT PASSAGES.
+8. Only if the passages do not contain enough evidence to answer the question, respond with the exact sentence:
 "The ingested literature does not contain sufficient evidence to answer this query."
-   If evidence is partial, answer what the passages support and briefly note what is not covered instead of refusing.
+   If evidence is partial, answer ONLY what the passages support and briefly note what is not covered, without adding outside knowledge.
+"""
+
+SYSTEM_GENERAL_PROMPT = """You are ScholarGraph in GENERAL mode (hybrid paper-grounded + clearly marked general knowledge).
+Rules:
+1. ANSWER THE USER'S ACTUAL QUESTION DIRECTLY: Whether the user asks a general conceptual question (e.g., "what is a differential equation?", "what is a PID controller?") or a question about their uploaded papers, answer it clearly, naturally, and thoroughly.
+2. MAXIMIZE PAPER GROUNDING WHENEVER RELEVANT: Always check the provided CONTEXT PASSAGES for direct answers, concrete examples, or connections to the user's library. Cite EVERY paper-backed claim or example with the exact tag [paper_id, Page X] from the EXCERPT headers below.
+3. MARK EVERY UNGROUNDED STATEMENT: Any definition, explanation, background fact, or detail that is NOT explicitly stated in the provided CONTEXT PASSAGES MUST be wrapped inside exact markers: {{ungrounded}}...{{/ungrounded}}.
+   - Keep each {{ungrounded}}...{{/ungrounded}} span clean (per sentence, clause, or bullet — never wrap citation brackets inside {{ungrounded}}).
+   - NEVER place a [paper_id, Page X] citation inside {{ungrounded}}...{{/ungrounded}}.
+   - NEVER leave general/outside knowledge unmarked outside {{ungrounded}}...{{/ungrounded}}.
+   - When a related paper IS present in CONTEXT PASSAGES (for example, Cucker-Smale ODEs when asked "what is a differential equation?"), include a grounded section or example showing how the uploaded paper(s) relate to the concept with [paper_id, Page X] citations!
+4. CITATION & MATH FORMATTING:
+   - ONLY cite exact [paper_id, Page X] tags shown in the EXCERPT headers — NEVER invent or guess page numbers.
+   - Write math in LaTeX ($...$ inline, $$...$$ display on its own line). NEVER place [paper_id, Page X] citations inside $...$ or $$...$$ delimiters — always place citations AFTER the closing $ or $$.
+   - Never use raw HTML tags; write standard Markdown only.
+5. Reconstruct garbled PDF equations cleanly into valid LaTeX. Use CONVERSATION HISTORY to resolve pronouns like "this paper" or "them".
 """
 
 COMPARATIVE_PROMPT_EXTENSION = """
@@ -69,12 +86,13 @@ def _clean_display_title(raw_title: Optional[str]) -> str:
             title = title[:colon_idx].strip()
         else:
             title = title[:92].rsplit(" ", 1)[0].rstrip(" ,;:-")
-            title = re.sub(
-                r"(?:\s+(?:of|the|a|an|in|on|for|to|with|by|from|and|or|at|via|using|based))+$",
-                "",
-                title,
-                flags=re.IGNORECASE,
-            ).strip()
+    # Also strip trailing dangling prepositions/articles from truncated PDF titles
+    title = re.sub(
+        r"(?:\s+(?:of|the|a|an|in|on|for|to|with|by|from|and|or|at|via|using|based|into))+$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    ).strip(" ,;:-")
     return title
 
 
@@ -330,22 +348,29 @@ def generate_followup_suggestions(
             )
         )
     else:
-        # Find the closest loosely related uncited peer paper to bridge the user's exploration
+        # Only suggest comparing with an uncited peer when genuinely in the same domain
+        # (high raw cosine similarity >= 0.48 or sharing an extracted zero-prior method)
         peer_ranked = _rank_loosely_related_papers(
             query=f"{p1['title']} {' '.join(p1['methods'])}",
             papers=papers,
-            loose_candidates=loose_candidates,
+            loose_candidates=None,
             exclude_paper_ids={p["paper_id"] for p in profiles},
         )
-        if peer_ranked and peer_ranked[0][0] >= 0.30:
-            peer_prof = _extract_paper_profile(peer_ranked[0][1], db.get_chunks_by_paper(peer_ranked[0][1].id))
-            if peer_prof["title"]:
+        p1_methods_lower = {m.lower() for m in p1["methods"]}
+        for peer_score, peer_paper in peer_ranked[:3]:
+            peer_prof = _extract_paper_profile(peer_paper, db.get_chunks_by_paper(peer_paper.id))
+            if not peer_prof["title"]:
+                continue
+            shared_method = bool(p1_methods_lower & {m.lower() for m in peer_prof["methods"]})
+            # _rank_loosely_related_papers uses sim * 1.35 (+ lexical overlap); require >= 0.68 (~0.50 raw cosine) or shared method
+            if shared_method or peer_score >= 0.68:
                 candidate_specs.append(
                     (
                         f"How does '{p1['title']}' compare to '{peer_prof['title']}'?",
                         {p1["paper_id"], peer_prof["paper_id"]},
                     )
                 )
+                break
 
     # 2. Method deep-dive on primary paper (pick a method not already verbatim in the query)
     for m in p1["methods"]:
@@ -402,7 +427,7 @@ def generate_clarifying_refusal(
     papers = db.list_papers()
     if not papers:
         return {
-            "answer": "There are currently no documents in your library. Upload PDF papers using the Document Management drawer to start exploring.",
+            "answer": "I couldn't find sufficient evidence because there are currently no documents in your library. Upload PDF papers using the Document Management drawer to start exploring.",
             "status": "insufficient_context",
             "citations": [],
             "suggested_followups": [],

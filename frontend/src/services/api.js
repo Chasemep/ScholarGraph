@@ -60,13 +60,14 @@ export async function deleteAllDocuments() {
   return data
 }
 
-export async function submitQuery({ query, topK = 5, paperIds = null, apiKey = null, history = [] }) {
+export async function submitQuery({ query, topK = 5, paperIds = null, apiKey = null, history = [], mode = 'grounded' }) {
   const { data } = await apiClient.post('/query', {
     query,
     top_k: topK,
     paper_ids: paperIds,
     api_key: apiKey,
     history,
+    mode,
   })
   return data
 }
