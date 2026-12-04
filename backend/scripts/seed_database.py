@@ -7,7 +7,7 @@ from backend.storage.db import db
 
 def seed_if_needed(force: bool = False) -> dict:
     """Ensure the 5 seed papers are parsed and indexed into SQLite, ChromaDB, and BM25."""
-    ensure_corpus_indexed(force_reingest=force)
+    ensure_corpus_indexed(force_reingest=force, sync_partial_vectors=True)
     papers = db.list_papers()
     chunks_count = len(db.get_all_chunks())
     vectors_count = vector_store.count()

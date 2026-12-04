@@ -149,8 +149,20 @@ def extract_seed_chunks_from_pdf(paper_spec: dict, pdf_path: Path) -> tuple[List
     return chunks, total_pages
 
 
-def ensure_corpus_indexed(force_reingest: bool = False) -> None:
-    """Ensure SQLite, ChromaDB, and in-memory BM25 index are populated and synchronized."""
+def ensure_corpus_indexed(
+    force_reingest: bool = False,
+    sync_partial_vectors: bool = False,
+) -> None:
+    """Ensure SQLite, ChromaDB, and in-memory BM25 index are populated and synchronized.
+
+    Skips heavy re-indexing when background upload/delete indexing holds INDEXING_LOCK so
+    concurrent queries and document listings remain fast during multi-file uploads.
+    """
+    from backend.api.document_routes import INDEXING_LOCK
+
+    if not force_reingest and not sync_partial_vectors and INDEXING_LOCK.locked():
+        return
+
     is_seeded = db.get_system_flag("initial_seeding_done") == "true"
     existing_papers = db.list_papers()
 
@@ -211,19 +223,31 @@ def ensure_corpus_indexed(force_reingest: bool = False) -> None:
             vec_count = vector_store.count()
         except Exception:
             vec_count = -1
-        if vec_count < len(all_db_chunks):
-            try:
-                if vec_count < 0:
-                    vector_store.recover_and_reindex(all_db_chunks)
-                else:
-                    batch_size = 100
-                    for i in range(0, len(all_db_chunks), batch_size):
-                        vector_store.index_chunks(all_db_chunks[i : i + batch_size])
-            except Exception as vec_exc:
-                if vector_store.is_compaction_or_hnsw_error(vec_exc):
-                    vector_store.recover_and_reindex(all_db_chunks)
-                else:
-                    raise
+        needs_vector_sync = (vec_count <= 0) or (sync_partial_vectors and vec_count < len(all_db_chunks))
+        if needs_vector_sync:
+            with INDEXING_LOCK:
+                # Re-check inside lock in case another worker just completed syncing
+                all_db_chunks = db.get_all_chunks()
+                if not all_db_chunks:
+                    return
+                try:
+                    vec_count = vector_store.count()
+                except Exception:
+                    vec_count = -1
+                if not ((vec_count <= 0) or (sync_partial_vectors and vec_count < len(all_db_chunks))):
+                    return
+                try:
+                    if vec_count < 0:
+                        vector_store.recover_and_reindex(all_db_chunks)
+                    else:
+                        batch_size = 100
+                        for i in range(0, len(all_db_chunks), batch_size):
+                            vector_store.index_chunks(all_db_chunks[i : i + batch_size])
+                except Exception as vec_exc:
+                    if vector_store.is_compaction_or_hnsw_error(vec_exc):
+                        vector_store.recover_and_reindex(all_db_chunks)
+                    else:
+                        raise
 
 
 @router.get("/documents", response_model=List[PaperMetadata])
