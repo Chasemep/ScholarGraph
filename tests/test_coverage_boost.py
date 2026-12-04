@@ -71,11 +71,14 @@ def test_has_query_overlap():
 
 
 def test_generate_clarifying_refusal():
-    # Without history
+    # Without history: should produce concrete, executable paper-grounded questions (never meta-clarifications!)
     res = generate_clarifying_refusal("What is the difference between the models?")
     assert res["status"] == "insufficient_context"
     assert len(res["suggested_followups"]) >= 1
-    assert "Which model(s) are you referring to?" in res["suggested_followups"][0]
+    for sug in res["suggested_followups"]:
+        assert "which model(s)" not in sug.lower()
+        assert "could you clarify" not in sug.lower()
+        assert "are you following up" not in sug.lower()
 
     # With dummy turn history referencing an indexed paper
     dummy_turn = MagicMock()
@@ -85,7 +88,10 @@ def test_generate_clarifying_refusal():
     res_hist = generate_clarifying_refusal("tell me more", history=[dummy_turn])
     assert res_hist["status"] == "insufficient_context"
     assert len(res_hist["suggested_followups"]) >= 1
-    assert any("following up" in s.lower() or "vaswani" in s.lower() or "attention" in s.lower() for s in res_hist["suggested_followups"])
+    assert any(
+        "attention" in s.lower() or "transformer" in s.lower() or "vaswani" in s.lower()
+        for s in res_hist["suggested_followups"]
+    )
 
 
 def test_extractive_fallback_synthesis():

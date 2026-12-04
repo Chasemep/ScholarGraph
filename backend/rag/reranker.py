@@ -181,8 +181,8 @@ class HybridReranker:
                 # discount lexical hits from spurious word overlaps (e.g. single generic word matches)
                 if norm_ce < 0.08 and vec_sim < 0.25:
                     combined = min(combined, norm_ce * 2.0 + vec_sim * 0.5)
-                # Floor when both BM25 and dense vector agree strongly on a broad domain term
-                elif norm_bm25 >= 0.40 and vec_sim >= 0.30:
+                # Floor when Cross-Encoder is not near-zero and both BM25 and dense vector agree strongly
+                elif norm_ce >= 0.08 and norm_bm25 >= 0.40 and vec_sim >= 0.30:
                     combined = max(combined, 0.45 + 0.35 * norm_bm25)
             else:
                 combined = 0.70 * norm_ce + 0.30 * max(0.0, vec_sim - 0.20)

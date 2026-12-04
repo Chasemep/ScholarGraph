@@ -18,6 +18,14 @@ export default function GraphLegend({ layoutDirection = 'TB' }) {
         <span className="w-3 h-2.5 rounded-[2px] bg-[#18181b] border border-dashed border-[#6366f1]/70 inline-block" />
         <span>Research Category</span>
       </div>
+      <div className="flex items-center gap-1.5">
+        <span className="w-2.5 h-2.5 rounded-[2px] bg-emerald-500/25 border border-emerald-400/70 inline-block" />
+        <span className="text-emerald-300">Shared Method</span>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <span className="w-2.5 h-2.5 rounded-[2px] bg-fuchsia-500/25 border border-fuchsia-400/70 inline-block" />
+        <span className="text-fuchsia-300">Differentiating Method</span>
+      </div>
       <span className="text-[#a1a1aa]/70 hidden sm:inline">
         · Click any category, paper, or citation edge to inspect details
       </span>

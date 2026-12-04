@@ -83,13 +83,15 @@ def extract_seed_chunks_from_pdf(paper_spec: dict, pdf_path: Path) -> tuple[List
                 if len(text_str) < 45:
                     return
 
-                x0 = max(0.0, min(float(w["x0"]) for w in block_words) / page_w)
-                y0 = max(0.0, min(float(w["top"]) for w in block_words) / page_h)
+                x0 = min(0.98, max(0.0, min(float(w["x0"]) for w in block_words) / page_w))
+                y0 = min(0.98, max(0.0, min(float(w["top"]) for w in block_words) / page_h))
                 x1 = min(1.0, max(float(w["x1"]) for w in block_words) / page_w)
                 y1 = min(1.0, max(float(w["bottom"]) for w in block_words) / page_h)
 
-                width = max(0.05, min(1.0 - x0, x1 - x0))
-                height = max(0.02, min(1.0 - y0, y1 - y0))
+                x0_val = round(x0, 4)
+                y0_val = round(y0, 4)
+                width_val = max(0.02, min(round(1.0 - x0_val, 4), round(max(0.02, x1 - x0), 4)))
+                height_val = max(0.02, min(round(1.0 - y0_val, 4), round(max(0.02, y1 - y0), 4)))
 
                 chunks.append(
                     TextChunk(
@@ -100,10 +102,10 @@ def extract_seed_chunks_from_pdf(paper_spec: dict, pdf_path: Path) -> tuple[List
                         page_number=page_num,
                         bbox=BoundingBox(
                             page=page_num,
-                            x=round(x0, 4),
-                            y=round(y0, 4),
-                            width=round(width, 4),
-                            height=round(height, 4),
+                            x=x0_val,
+                            y=y0_val,
+                            width=width_val,
+                            height=height_val,
                         ),
                         text=text_str,
                         token_count=max(1, len(text_str.split())),
@@ -147,8 +149,20 @@ def extract_seed_chunks_from_pdf(paper_spec: dict, pdf_path: Path) -> tuple[List
     return chunks, total_pages
 
 
-def ensure_corpus_indexed(force_reingest: bool = False) -> None:
-    """Ensure SQLite, ChromaDB, and in-memory BM25 index are populated and synchronized."""
+def ensure_corpus_indexed(
+    force_reingest: bool = False,
+    sync_partial_vectors: bool = False,
+) -> None:
+    """Ensure SQLite, ChromaDB, and in-memory BM25 index are populated and synchronized.
+
+    Skips heavy re-indexing when background upload/delete indexing holds INDEXING_LOCK so
+    concurrent queries and document listings remain fast during multi-file uploads.
+    """
+    from backend.api.document_routes import INDEXING_LOCK
+
+    if not force_reingest and not sync_partial_vectors and INDEXING_LOCK.locked():
+        return
+
     is_seeded = db.get_system_flag("initial_seeding_done") == "true"
     existing_papers = db.list_papers()
 
@@ -204,10 +218,36 @@ def ensure_corpus_indexed(force_reingest: bool = False) -> None:
     all_db_chunks = db.get_all_chunks()
     if len(bm25_index.chunks) != len(all_db_chunks):
         bm25_index.build_index(all_db_chunks)
-    if vector_store.count() == 0 and all_db_chunks:
-        batch_size = 100
-        for i in range(0, len(all_db_chunks), batch_size):
-            vector_store.index_chunks(all_db_chunks[i : i + batch_size])
+    if all_db_chunks:
+        try:
+            vec_count = vector_store.count()
+        except Exception:
+            vec_count = -1
+        needs_vector_sync = (vec_count <= 0) or (sync_partial_vectors and vec_count < len(all_db_chunks))
+        if needs_vector_sync:
+            with INDEXING_LOCK:
+                # Re-check inside lock in case another worker just completed syncing
+                all_db_chunks = db.get_all_chunks()
+                if not all_db_chunks:
+                    return
+                try:
+                    vec_count = vector_store.count()
+                except Exception:
+                    vec_count = -1
+                if not ((vec_count <= 0) or (sync_partial_vectors and vec_count < len(all_db_chunks))):
+                    return
+                try:
+                    if vec_count < 0:
+                        vector_store.recover_and_reindex(all_db_chunks)
+                    else:
+                        batch_size = 100
+                        for i in range(0, len(all_db_chunks), batch_size):
+                            vector_store.index_chunks(all_db_chunks[i : i + batch_size])
+                except Exception as vec_exc:
+                    if vector_store.is_compaction_or_hnsw_error(vec_exc):
+                        vector_store.recover_and_reindex(all_db_chunks)
+                    else:
+                        raise
 
 
 @router.get("/documents", response_model=List[PaperMetadata])
@@ -237,17 +277,73 @@ def stream_paper_pdf(paper_id: str) -> FileResponse:
     )
 
 
+@router.delete("/documents")
+def delete_all_documents() -> dict:
+    """Delete all indexed papers and their PDFs/chunks from disk, SQLite, ChromaDB, and BM25."""
+    from backend.api.document_routes import INDEXING_LOCK
+
+    with INDEXING_LOCK:
+        papers = db.list_papers()
+        deleted_count = 0
+        for paper in papers:
+            if paper.filepath:
+                try:
+                    file_store.delete_pdf(paper.filepath)
+                except Exception:
+                    pass
+            db.delete_paper(paper.id)
+            deleted_count += 1
+
+        # Reset the ChromaDB collection cleanly instead of per-paper deletes
+        # to prevent HNSW tombstone/compaction corruption on subsequent uploads.
+        try:
+            vector_store.reset_collection()
+        except Exception:
+            pass
+
+        bm25_index.build_index([])
+        db.set_system_flag("initial_seeding_done", "true")
+        try:
+            from backend.graph.entity_miner import entity_miner
+            from backend.graph.graph_builder import graph_builder
+
+            graph_builder.graph.clear()
+            entity_miner._paper_cache.clear()
+        except Exception:
+            pass
+    return {"deleted": True, "deleted_count": deleted_count}
+
+
 @router.delete("/documents/{paper_id}")
 def delete_document(paper_id: str) -> dict:
     """Delete an indexed paper and its chunks from SQLite, ChromaDB, and BM25."""
-    paper = db.get_paper(paper_id)
-    if not paper:
-        raise HTTPException(status_code=404, detail=f"Paper with ID '{paper_id}' not found.")
+    from backend.api.document_routes import INDEXING_LOCK
 
-    db.delete_paper(paper_id)
-    vector_store.delete_paper_chunks(paper_id)
-    bm25_index.build_index(db.get_all_chunks())
-    db.set_system_flag("initial_seeding_done", "true")
+    with INDEXING_LOCK:
+        paper = db.get_paper(paper_id)
+        if not paper:
+            raise HTTPException(status_code=404, detail=f"Paper with ID '{paper_id}' not found.")
+
+        if paper.filepath:
+            try:
+                file_store.delete_pdf(paper.filepath)
+            except Exception:
+                pass
+
+        db.delete_paper(paper_id)
+        remaining_chunks = db.get_all_chunks()
+        if not remaining_chunks:
+            vector_store.reset_collection()
+        else:
+            try:
+                vector_store.delete_paper_chunks(paper_id)
+            except Exception as vec_exc:
+                if vector_store.is_compaction_or_hnsw_error(vec_exc):
+                    vector_store.recover_and_reindex(remaining_chunks)
+                else:
+                    raise
+        bm25_index.build_index(remaining_chunks)
+        db.set_system_flag("initial_seeding_done", "true")
     return {"deleted": True, "paper_id": paper_id}
 
 
@@ -526,7 +622,7 @@ def query_literature(request: QueryRequest) -> QueryResponse:
             answer="There are currently no documents in the corpus. Please upload PDF papers using the Document Management drawer to begin literature exploration.",
             status="insufficient_context",
             citations=[],
-            suggested_followups=["Upload PDF research papers using the Document Management drawer."],
+            suggested_followups=[],
             model_used="deterministic-guardrail",
             retrieval_latency_ms=0.0,
             synthesis_latency_ms=0.0,
@@ -599,6 +695,7 @@ def query_literature(request: QueryRequest) -> QueryResponse:
         formula_mode=is_formula,
         history=history,
         retrieval_query=retrieval_query,
+        loose_candidates=vector_hits[:12],
     )
     t_synthesis_ms = round((time.perf_counter() - t1) * 1000.0, 2)
 

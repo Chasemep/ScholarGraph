@@ -9,6 +9,7 @@ import {
   fetchDocuments,
   submitQuery,
   deleteDocument,
+  deleteAllDocuments,
   checkSystemHealth,
   fetchKnowledgeGraph,
   highlightKnowledgeGraph,
@@ -206,6 +207,32 @@ export default function App() {
     }
   }
 
+  const handleDeleteAllPapers = async () => {
+    try {
+      const count = papers.length
+      await deleteAllDocuments()
+      setPapers([])
+      setSelectedPaperIds([])
+      setActivePaper(null)
+      setActiveCitation(null)
+      setActiveGraphQuery('')
+      setGraphData({
+        elements: { nodes: [], edges: [] },
+        total_nodes: 0,
+        total_edges: 0,
+      })
+      try {
+        const freshGraph = await fetchKnowledgeGraph({ minDegree: 1 })
+        setGraphData(freshGraph)
+      } catch {
+        // Keep empty graph state if refresh fails
+      }
+      showToast(`Removed all ${count} ${count === 1 ? 'paper' : 'papers'} from your corpus.`)
+    } catch (err) {
+      showToast(`Failed to delete all papers: ${err.message}`, 'error')
+    }
+  }
+
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#09090b] text-[#f4f4f5] relative">
       {/* Toast Notification Banner */}
@@ -244,6 +271,7 @@ export default function App() {
         onTogglePaperFilter={togglePaperFilter}
         onClearPaperFilters={() => setSelectedPaperIds([])}
         onDeletePaper={handleDeletePaper}
+        onDeleteAllPapers={handleDeleteAllPapers}
         rightTab={rightTab}
         onChangeRightTab={setRightTab}
         graphNodeCount={papers.length}
@@ -272,6 +300,7 @@ export default function App() {
             </div>
           ) : rightTab === 'graph' ? (
             <GraphCanvas
+              key={papers.length === 0 ? 'graph-empty' : 'graph-active'}
               graphData={graphData}
               activeQuery={activeGraphQuery}
               onResetHighlight={handleResetGraphHighlight}

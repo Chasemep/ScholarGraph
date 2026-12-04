@@ -1,5 +1,6 @@
 """Strict context-constrained synthesis generator with Gemini API & deterministic extractive fallback."""
 
+import difflib
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
@@ -11,6 +12,7 @@ from backend.core.prompts import (
     REFUSAL_MESSAGE,
     SYSTEM_GROUNDING_PROMPT,
     generate_clarifying_refusal,
+    generate_followup_suggestions,
 )
 from backend.models.paper import TextChunk
 from backend.models.rag import CitationToken
@@ -166,6 +168,147 @@ def _repair_bare_page_citations(text: str, valid_paper_ids: set) -> str:
     return "\n".join(lines)
 
 
+def _verify_and_repair_inline_citations(
+    text: str,
+    citations: List[CitationToken],
+) -> Tuple[str, List[CitationToken]]:
+    """Verify every inline [paper_id, Page N] tag against retrieved chunks (and SQLite fallback).
+
+    Prevents LLMs from citing hallucinated or misread page numbers (e.g. citing Page 10
+    References instead of Page 3 Model Architecture) by remapping ungrounded page numbers
+    to the actual chunk containing the surrounding claim and ensuring that chunk is included
+    in the returned citations list with its true bounding box.
+    """
+    if not text or not citations:
+        return text, citations
+
+    valid_pairs = {(c.paper_id, int(c.page)) for c in citations}
+    valid_paper_ids = {c.paper_id for c in citations}
+    citations_by_paper: Dict[str, List[CitationToken]] = {}
+    for c in citations:
+        citations_by_paper.setdefault(c.paper_id, []).append(c)
+
+    extra_citations_by_key: Dict[Tuple[str, int, str], CitationToken] = {}
+    db_chunks_cache: Dict[str, List[TextChunk]] = {}
+
+    def _get_paper_chunks(pid: str) -> List[TextChunk]:
+        if pid not in db_chunks_cache:
+            try:
+                from backend.storage.db import db
+
+                db_chunks_cache[pid] = db.get_chunks_by_paper(pid)
+            except Exception:
+                db_chunks_cache[pid] = []
+        return db_chunks_cache[pid]
+
+    def _best_page_for_claim(pid: str, claim_context: str) -> Optional[int]:
+        claim_tokens = set(tokenize_scientific_text(claim_context))
+        # Also extract numeric/technical tokens (e.g. "110m", "340m", "768", "175")
+        claim_nums = set(re.findall(r"\b\d+[a-zA-Z]?\b", claim_context.lower()))
+
+        # 1. Check already-retrieved citations for this paper first
+        best_cit_score = 0.0
+        best_cit_page: Optional[int] = None
+        for c in citations_by_paper.get(pid, []):
+            c_text = f"{c.section} {c.snippet}"
+            c_tokens = set(tokenize_scientific_text(c_text))
+            c_nums = set(re.findall(r"\b\d+[a-zA-Z]?\b", c_text.lower()))
+            score = len(claim_tokens & c_tokens) + 1.5 * len(claim_nums & c_nums)
+            if score > best_cit_score:
+                best_cit_score = score
+                best_cit_page = int(c.page)
+
+        # 2. Search all SQLite chunks for this paper (excluding References!) to locate exact ground truth
+        best_db_score = 0.0
+        best_db_chunk: Optional[TextChunk] = None
+        for ch in _get_paper_chunks(pid):
+            if (ch.section or "").strip().lower() == "references":
+                continue
+            ch_tokens = set(tokenize_scientific_text(f"{ch.section} {ch.text}"))
+            ch_nums = set(re.findall(r"\b\d+[a-zA-Z]?\b", ch.text.lower()))
+            score = len(claim_tokens & ch_tokens) + 1.5 * len(claim_nums & ch_nums)
+            if score > best_db_score:
+                best_db_score = score
+                best_db_chunk = ch
+
+        # Prefer an already-retrieved citation unless a DB chunk is a clearly stronger match
+        if best_db_chunk is not None and best_db_score >= max(3.0, best_cit_score + 2.0):
+            key = (best_db_chunk.paper_id, int(best_db_chunk.page_number), best_db_chunk.id)
+            if key not in extra_citations_by_key and (best_db_chunk.paper_id, int(best_db_chunk.page_number)) not in valid_pairs:
+                snippet = best_db_chunk.text[:240].strip() + ("..." if len(best_db_chunk.text) > 240 else "")
+                extra_citations_by_key[key] = CitationToken(
+                    paper_id=best_db_chunk.paper_id,
+                    paper_title=best_db_chunk.paper_title or best_db_chunk.paper_id,
+                    page=int(best_db_chunk.page_number),
+                    bbox=best_db_chunk.bbox,
+                    chunk_id=best_db_chunk.id,
+                    section=best_db_chunk.section,
+                    snippet=snippet,
+                    relevance_score=0.75,
+                )
+            return int(best_db_chunk.page_number)
+
+        if best_cit_page is not None:
+            return best_cit_page
+        p_cits = citations_by_paper.get(pid, [])
+        return int(p_cits[0].page) if p_cits else None
+
+    bracket_re = re.compile(r"\[([^\]]+)\]")
+    part_re = re.compile(r"^\s*(paper_[\w-]+)\s*,\s*(?:Pages?|p\.?)\s*([\d\s,\-–]+)\s*$", re.IGNORECASE)
+
+    def _replace_bracket(match: "re.Match[str]") -> str:
+        inner = match.group(1)
+        # Extract local surrounding sentence before this bracket as claim context
+        start_pos = match.start()
+        ctx_window = text[max(0, start_pos - 260) : start_pos]
+        # Keep only the current line / last sentence
+        ctx_window = ctx_window.split("\n")[-1]
+        parts = [p.strip() for p in inner.split(";") if p.strip()]
+        rebuilt: List[str] = []
+        changed = False
+
+        for part in parts:
+            pm = part_re.match(part)
+            if not pm:
+                rebuilt.append(part)
+                continue
+            pid = pm.group(1)
+            if pid not in valid_paper_ids:
+                # Heal minor LLM typos in long paper_ids (e.g. "..._of_type" -> "..._of_deep")
+                close = difflib.get_close_matches(pid, list(valid_paper_ids), n=1, cutoff=0.72)
+                if close:
+                    pid = close[0]
+                    changed = True
+                else:
+                    rebuilt.append(part)
+                    continue
+            nums = [int(n) for n in re.findall(r"\d+", pm.group(2))]
+            if len(nums) == 2 and re.search(r"[-–]", pm.group(2)) and 0 <= nums[1] - nums[0] <= 10:
+                nums = list(range(nums[0], nums[1] + 1))
+
+            resolved_pages: List[int] = []
+            for pnum in nums:
+                if (pid, pnum) in valid_pairs:
+                    if pnum not in resolved_pages:
+                        resolved_pages.append(pnum)
+                else:
+                    changed = True
+                    repaired = _best_page_for_claim(pid, ctx_window)
+                    if repaired is not None and repaired not in resolved_pages:
+                        resolved_pages.append(repaired)
+
+            for rp in resolved_pages:
+                rebuilt.append(f"{pid}, Page {rp}")
+
+        if not changed:
+            return match.group(0)
+        return "[" + "; ".join(rebuilt) + "]" if rebuilt else ""
+
+    repaired_text = bracket_re.sub(_replace_bracket, text)
+    combined_citations = list(citations) + list(extra_citations_by_key.values())
+    return repaired_text, combined_citations
+
+
 class GroundedGenerator:
     """Executes strictly grounded answer synthesis with zero-hallucination guardrails."""
 
@@ -264,11 +407,17 @@ class GroundedGenerator:
         formula_mode: bool = False,
         history: Optional[List[Any]] = None,
         retrieval_query: Optional[str] = None,
+        loose_candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Generate a grounded answer and return status, answer, citations, and model_used."""
         guard_query = retrieval_query or query
         if not ranked_candidates or not _has_query_overlap(guard_query, ranked_candidates):
-            return generate_clarifying_refusal(query, history=history, ranked_candidates=ranked_candidates)
+            return generate_clarifying_refusal(
+                query,
+                history=history,
+                ranked_candidates=ranked_candidates,
+                loose_candidates=loose_candidates,
+            )
 
         valid_candidates = [
             c
@@ -276,7 +425,12 @@ class GroundedGenerator:
             if float(c.get("relevance_score", 0.0)) >= settings.min_relevance_threshold
         ]
         if not valid_candidates:
-            return generate_clarifying_refusal(query, history=history, ranked_candidates=ranked_candidates)
+            return generate_clarifying_refusal(
+                query,
+                history=history,
+                ranked_candidates=ranked_candidates,
+                loose_candidates=loose_candidates,
+            )
 
         citations = build_citation_tokens(valid_candidates)
         if api_key_override and api_key_override.strip() == "LOCAL_FALLBACK":
@@ -293,16 +447,14 @@ class GroundedGenerator:
                 by_paper.setdefault(c.paper_id, []).append(c)
 
             context_blocks: List[str] = []
-            idx = 1
             for pid, p_chunks in by_paper.items():
                 title = p_chunks[0].paper_title or pid
                 block_lines = [f"=== PAPER paper_id={pid} | title={title} ==="]
                 for c in sorted(p_chunks, key=lambda x: (x.page_number, x.id)):
                     block_lines.append(
-                        f"PASSAGE {idx} | paper_id={c.paper_id} | Page={c.page_number} | Section={c.section}\n"
-                        f"CONTENT: {c.text}"
+                        f"EXCERPT (cite as [{c.paper_id}, Page {c.page_number}] | Section: {c.section}):\n"
+                        f"{c.text}"
                     )
-                    idx += 1
                 context_blocks.append("\n\n".join(block_lines))
 
             if formula_mode:
@@ -357,17 +509,25 @@ class GroundedGenerator:
                 if is_refusal:
                     top_score = float(valid_candidates[0].get("relevance_score", 0.0)) if valid_candidates else 0.0
                     if top_score < (settings.min_relevance_threshold + 0.25):
-                        clarification = generate_clarifying_refusal(query, history=history, ranked_candidates=valid_candidates)
+                        clarification = generate_clarifying_refusal(
+                            query,
+                            history=history,
+                            ranked_candidates=valid_candidates,
+                            loose_candidates=loose_candidates,
+                        )
                         clarification["model_used"] = used_model_name
-                        # If Gemini provided a helpful partial explanation alongside the refusal, prepend it
-                        if len(llm_text.strip()) > 100:
-                            clarification["answer"] = f"{llm_text.strip()}\n\n---\n**Suggested follow-ups / clarifications:**\n" + "\n".join(f"• *{s}*" for s in clarification["suggested_followups"])
+                        # If Gemini provided a helpful partial explanation alongside the refusal, keep it clean without duplicating chips
+                        if len(llm_text.strip()) > 100 and "insufficient evidence" not in llm_lower[:90]:
+                            clarification["answer"] = (
+                                f"{llm_text.strip()}\n\nTry one of the grounded follow-up questions below:"
+                            )
                         return clarification
                     # Strong evidence present in valid candidates; proceed to extractive synthesis fallback
                 valid_paper_ids = {c.paper_id for c in citations}
                 has_valid_citation = any(pid in llm_text for pid in valid_paper_ids)
                 if llm_text and has_valid_citation:
                     llm_text = _repair_bare_page_citations(llm_text, valid_paper_ids)
+                    llm_text, all_verified_citations = _verify_and_repair_inline_citations(llm_text, citations)
                     # Only list sources the answer actually cites (paper_id + page), not every passage sent
                     cited_pairs = set()
                     for m in re.finditer(r"\[([^\]]+)\]", llm_text):
@@ -380,11 +540,20 @@ class GroundedGenerator:
                                 nums = list(range(nums[0], nums[1] + 1))
                             for n in nums:
                                 cited_pairs.add((pm.group(1), n))
-                    used = [c for c in citations if (c.paper_id, c.page) in cited_pairs]
+                    used = [c for c in all_verified_citations if (c.paper_id, c.page) in cited_pairs]
+                    final_cits = used or all_verified_citations
+                    followups = generate_followup_suggestions(
+                        query=query,
+                        cited_paper_ids=[c.paper_id for c in final_cits],
+                        history=history,
+                        loose_candidates=loose_candidates,
+                        limit=3,
+                    )
                     return {
                         "answer": llm_text,
                         "status": "success",
-                        "citations": used or citations,
+                        "citations": final_cits,
+                        "suggested_followups": followups,
                         "model_used": used_model_name,
                     }
             except Exception:
@@ -392,12 +561,25 @@ class GroundedGenerator:
 
         extractive_answer = extractive_fallback_synthesis(query, valid_candidates)
         if "insufficient evidence" in extractive_answer.lower() or len(extractive_answer.strip()) < 30:
-            return generate_clarifying_refusal(query, history=history, ranked_candidates=valid_candidates)
+            return generate_clarifying_refusal(
+                query,
+                history=history,
+                ranked_candidates=valid_candidates,
+                loose_candidates=loose_candidates,
+            )
 
+        followups = generate_followup_suggestions(
+            query=query,
+            cited_paper_ids=[c.paper_id for c in citations],
+            history=history,
+            loose_candidates=loose_candidates,
+            limit=3,
+        )
         return {
             "answer": extractive_answer,
             "status": "success",
             "citations": citations,
+            "suggested_followups": followups,
             "model_used": "extractive-fallback",
         }
 

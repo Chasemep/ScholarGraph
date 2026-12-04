@@ -25,7 +25,8 @@ from backend.rag.bm25_index import tokenize_scientific_text
 NODE_COLORS: Dict[str, str] = {
     "Paper": "#38BDF8",    # Sky Blue
     "Author": "#A78BFA",   # Violet
-    "Method": "#34D399",   # Emerald
+    "Method": "#34D399",   # Emerald (Shared / Default Method)
+    "UniqueMethod": "#E879F9",  # Fuchsia (Differentiating Method)
     "Dataset": "#FBBF24",  # Amber
     "Metric": "#F472B6",   # Pink
 }
@@ -96,6 +97,9 @@ class KnowledgeGraphBuilder:
                     "total_pages": paper.total_pages,
                     "description": summary_text,
                     "methods": mined["methods"],
+                    "shared_methods": assign.get("shared_methods", []),
+                    "unique_methods": assign.get("unique_methods", []),
+                    "group_size": assign.get("group_size", 1),
                     "datasets": mined["datasets"],
                     "metrics": mined["metrics"],
                     "group_id": assign.get("group_id", "group_1"),
@@ -192,13 +196,28 @@ class KnowledgeGraphBuilder:
                     weight=1.0,
                 )
 
-            # Top signature Methods per paper (up to 3)
-            top_methods = _prioritize_entities(mined["methods"], priority_context, max_count=3)
+            # Top signature Methods per paper (prioritize both shared group anchors and differentiating methods)
+            assign = paper_assignments.get(paper.id, {})
+            p_shared = assign.get("shared_methods", [])
+            p_unique = assign.get("unique_methods", [])
+            ordered_methods = list(dict.fromkeys(p_shared[:2] + p_unique[:2] + mined["methods"]))
+            top_methods = _prioritize_entities(ordered_methods, priority_context, max_count=4)
+            shared_set = set(p_shared)
             for method_name in top_methods:
                 method_node_id = _slugify_id("method", method_name)
                 evidence = _register_entity_node(
                     method_node_id, method_name, "Method", paper, p_chunks
                 )
+                # Color-code Method nodes: Emerald for group-shared anchors, Fuchsia for paper-differentiating variants
+                m_meta = g.nodes[method_node_id]["metadata"]
+                if method_name in shared_set or len(m_meta.get("papers", [])) >= 2:
+                    m_meta["method_role"] = "shared"
+                    g.nodes[method_node_id]["color"] = NODE_COLORS["Method"]
+                elif assign.get("group_size", 1) >= 2:
+                    m_meta["method_role"] = "unique"
+                    g.nodes[method_node_id]["color"] = NODE_COLORS["UniqueMethod"]
+                else:
+                    m_meta.setdefault("method_role", "standard")
                 edge_label = (
                     "PROPOSES"
                     if evidence["role"] == "Introduces / Proposes"

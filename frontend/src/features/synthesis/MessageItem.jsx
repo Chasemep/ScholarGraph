@@ -92,17 +92,22 @@ export default function MessageItem({
 
       {/* Suggested Follow-Up Prompts */}
       {message.suggested_followups && message.suggested_followups.length > 0 && (
-        <div className="pt-2 flex flex-wrap gap-2">
-          {message.suggested_followups.map((sug, sIdx) => (
-            <button
-              key={`${message.id}-sug-${sIdx}`}
-              type="button"
-              onClick={() => onSendQuery(sug)}
-              className="text-left text-xs px-3 py-1.5 rounded-lg bg-[#6366f1]/10 text-[#a5b4fc] border border-[#6366f1]/30 hover:bg-[#6366f1]/20 hover:border-[#6366f1]/60 transition cursor-pointer"
-            >
-              💡 {sug}
-            </button>
-          ))}
+        <div className="pt-2.5 space-y-1.5">
+          <p className="text-[11px] font-medium uppercase tracking-wider text-[#a1a1aa]">
+            Suggested Follow-ups
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {message.suggested_followups.map((sug, sIdx) => (
+              <button
+                key={`${message.id}-sug-${sIdx}`}
+                type="button"
+                onClick={() => onSendQuery(sug)}
+                className="text-left text-xs px-3 py-1.5 rounded-lg bg-[#6366f1]/10 text-[#a5b4fc] border border-[#6366f1]/30 hover:bg-[#6366f1]/20 hover:border-[#6366f1]/60 transition cursor-pointer"
+              >
+                💡 {sug}
+              </button>
+            ))}
+          </div>
         </div>
       )}
 

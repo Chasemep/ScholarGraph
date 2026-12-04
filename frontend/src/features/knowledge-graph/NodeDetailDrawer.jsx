@@ -98,25 +98,69 @@ export default function NodeDetailDrawer({
             </div>
           )}
 
-          {(categoryDetails?.methods?.length > 0 || categoryDetails?.datasets?.length > 0) && (
+          {(categoryDetails?.shared_methods?.length > 0 ||
+            categoryDetails?.differentiating_methods?.length > 0 ||
+            categoryDetails?.methods?.length > 0 ||
+            categoryDetails?.datasets?.length > 0) && (
             <div className="space-y-2">
-              {categoryDetails.methods?.length > 0 && (
-                <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-[#27272a]">
+              {categoryDetails.shared_methods?.length > 0 && (
+                <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-emerald-500/25">
                   <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-400 mb-1.5">
-                    Methods in This Group ({categoryDetails.methods.length})
+                    Shared Group Methods ({categoryDetails.shared_methods.length})
                   </p>
                   <div className="flex flex-wrap gap-1">
-                    {categoryDetails.methods.map((m) => (
+                    {categoryDetails.shared_methods.map((sm) => (
                       <span
-                        key={m}
-                        className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                        key={sm.name}
+                        className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 flex items-center gap-1"
+                        title={`Shared by ${sm.count} of ${sm.total} papers in this group`}
                       >
-                        {m}
+                        <span>{sm.name}</span>
+                        <span className="text-[9px] font-mono text-emerald-400/90">
+                          {sm.count}/{sm.total}
+                        </span>
                       </span>
                     ))}
                   </div>
                 </div>
               )}
+              {categoryDetails.differentiating_methods?.length > 0 && (
+                <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-fuchsia-500/25">
+                  <p className="text-[10px] font-medium uppercase tracking-wider text-fuchsia-400 mb-1.5">
+                    Differentiating Methods ({categoryDetails.differentiating_methods.length})
+                  </p>
+                  <div className="flex flex-wrap gap-1">
+                    {categoryDetails.differentiating_methods.map((dm, dIdx) => (
+                      <span
+                        key={`${dm.paper_id}-${dm.name}-${dIdx}`}
+                        className="text-[11px] px-2 py-0.5 rounded bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/35"
+                        title={`Unique to: ${dm.paper_title}${dm.year ? ` (${dm.year})` : ''}`}
+                      >
+                        {dm.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {!categoryDetails.shared_methods?.length &&
+                !categoryDetails.differentiating_methods?.length &&
+                categoryDetails.methods?.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-[#27272a]">
+                    <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-400 mb-1.5">
+                      Methods in This Group ({categoryDetails.methods.length})
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {categoryDetails.methods.map((m) => (
+                        <span
+                          key={m}
+                          className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                        >
+                          {m}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
               {categoryDetails.datasets?.length > 0 && (
                 <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-[#27272a]">
                   <p className="text-[10px] font-medium uppercase tracking-wider text-amber-400 mb-1.5">
@@ -178,6 +222,28 @@ export default function NodeDetailDrawer({
                       p.{pItem.page || 1}
                     </button>
                   </div>
+                  {(pItem.shared_methods?.length > 0 || pItem.unique_methods?.length > 0) && (
+                    <div className="flex flex-wrap gap-1">
+                      {(pItem.shared_methods || []).map((m) => (
+                        <span
+                          key={`sh-${m}`}
+                          className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35"
+                          title="Shared across papers in this group"
+                        >
+                          {m}
+                        </span>
+                      ))}
+                      {(pItem.unique_methods || []).map((m) => (
+                        <span
+                          key={`un-${m}`}
+                          className="text-[10px] px-1.5 py-0.5 rounded bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/35"
+                          title="Differentiating method specific to this paper"
+                        >
+                          {m}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {pItem.excerpt && (
                     <p className="text-xs text-[#e4e4e7] leading-relaxed bg-[#18181b]/70 p-2 rounded border border-[#27272a]/70">
                       &ldquo;
@@ -373,22 +439,63 @@ export default function NodeDetailDrawer({
 
         {selectedNode.type === 'Paper' && selectedNode.metadata && (
           <div className="space-y-2">
-            {selectedNode.metadata.methods?.length > 0 && (
-              <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-[#27272a]">
-                <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-400 mb-1.5">
-                  Methods ({selectedNode.metadata.methods.length})
-                </p>
-                <div className="flex flex-wrap gap-1">
-                  {selectedNode.metadata.methods.map((m) => (
-                    <span
-                      key={m}
-                      className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                    >
-                      {m}
-                    </span>
-                  ))}
+            {(selectedNode.metadata.shared_methods?.length > 0 ||
+              selectedNode.metadata.unique_methods?.length > 0) &&
+            (selectedNode.metadata.group_size || 1) >= 2 ? (
+              <>
+                {selectedNode.metadata.shared_methods?.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-emerald-500/25">
+                    <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-400 mb-1.5">
+                      Shared Group Methods ({selectedNode.metadata.shared_methods.length})
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {selectedNode.metadata.shared_methods.map((m) => (
+                        <span
+                          key={m}
+                          className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35"
+                        >
+                          {m}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {selectedNode.metadata.unique_methods?.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-fuchsia-500/25">
+                    <p className="text-[10px] font-medium uppercase tracking-wider text-fuchsia-400 mb-1.5">
+                      Differentiating Methods ({selectedNode.metadata.unique_methods.length})
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {selectedNode.metadata.unique_methods.map((m) => (
+                        <span
+                          key={m}
+                          className="text-[11px] px-2 py-0.5 rounded bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/35"
+                        >
+                          {m}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              selectedNode.metadata.methods?.length > 0 && (
+                <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-[#27272a]">
+                  <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-400 mb-1.5">
+                    Methods ({selectedNode.metadata.methods.length})
+                  </p>
+                  <div className="flex flex-wrap gap-1">
+                    {selectedNode.metadata.methods.map((m) => (
+                      <span
+                        key={m}
+                        className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                      >
+                        {m}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )
             )}
             {selectedNode.metadata.datasets?.length > 0 && (
               <div className="p-2.5 rounded-lg bg-[#09090b]/60 border border-[#27272a]">

@@ -33,7 +33,7 @@ export default function UploadModal({ isOpen, onClose, onUploadComplete }) {
   const readyCount = tasks.filter((t) => t.status === 'ready').length
 
   const handleCloseModal = () => {
-    if (!isUploading) {
+    if (!isUploading || allTasksFinished) {
       setTasks([])
       setSelectedFiles([])
       setErrorMsg(null)
@@ -64,8 +64,9 @@ export default function UploadModal({ isOpen, onClose, onUploadComplete }) {
   const pollTasksUntilComplete = async (initialTasks) => {
     let activeTasks = [...initialTasks]
     let attempts = 0
+    const maxAttempts = 1800 // Up to 30 minutes for large multi-document batches
 
-    while (attempts < 300) {
+    while (attempts < maxAttempts) {
       const allDone = activeTasks.every(
         (t) => t.status === 'ready' || t.status === 'failed'
       )
@@ -285,7 +286,7 @@ export default function UploadModal({ isOpen, onClose, onUploadComplete }) {
             onClick={handleCloseModal}
             className="px-3 py-1.5 rounded-md bg-[#09090b] hover:bg-[#27272a] border border-[#27272a] text-xs font-medium text-[#a1a1aa] hover:text-[#f4f4f5] transition cursor-pointer"
           >
-            {allTasksFinished && selectedFiles.length === 0 ? 'Cancel' : 'Close'}
+            {isUploading ? 'Run in Background' : allTasksFinished && selectedFiles.length === 0 ? 'Cancel' : 'Close'}
           </button>
 
           {allTasksFinished && selectedFiles.length === 0 ? (

@@ -120,9 +120,20 @@ export default function GraphCanvas({
 
     if (paperNodes.length === 0) {
       if (cyRef.current) {
-        cyRef.current.destroy()
+        try {
+          cyRef.current.elements().remove()
+          cyRef.current.destroy()
+        } catch {
+          // ignore cleanup errors
+        }
         cyRef.current = null
       }
+      if (containerRef.current) {
+        containerRef.current.innerHTML = ''
+      }
+      setSelectedNode(null)
+      setSelectedEdge(null)
+      setSelectedCategory(null)
       setStats({ papers: 0, groups: 0 })
       setYearTicks([])
       return
@@ -210,7 +221,6 @@ export default function GraphCanvas({
       elements: cyElements,
       minZoom: 0.3,
       maxZoom: 2.4,
-      wheelSensitivity: 0.22,
       style: buildCytoscapeStylesheet(),
       layout: {
         name: 'preset',
@@ -279,8 +289,16 @@ export default function GraphCanvas({
 
     return () => {
       if (cyRef.current) {
-        cyRef.current.destroy()
+        try {
+          cyRef.current.elements().remove()
+          cyRef.current.destroy()
+        } catch {
+          // ignore cleanup errors
+        }
         cyRef.current = null
+      }
+      if (containerRef.current) {
+        containerRef.current.innerHTML = ''
       }
     }
   }, [processedGraph, layoutDirection])
@@ -326,7 +344,10 @@ export default function GraphCanvas({
   return (
     <div className="relative w-full h-full bg-[#09090b] overflow-hidden select-none">
       {/* Cytoscape Canvas Mount */}
-      <div ref={containerRef} className="w-full h-full" />
+      <div
+        ref={containerRef}
+        className={processedGraph.paperNodes.length === 0 ? 'hidden' : 'w-full h-full'}
+      />
 
       {/* Empty State */}
       {processedGraph.paperNodes.length === 0 && (

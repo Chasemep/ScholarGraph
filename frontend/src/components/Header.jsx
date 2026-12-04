@@ -25,6 +25,7 @@ export default function Header({
   onTogglePaperFilter,
   onClearPaperFilters,
   onDeletePaper,
+  onDeleteAllPapers,
   rightTab,
   onChangeRightTab,
   graphNodeCount = 0,
@@ -34,6 +35,8 @@ export default function Header({
 }) {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [isCorpusOpen, setIsCorpusOpen] = useState(false)
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false)
+  const [isDeletingAll, setIsDeletingAll] = useState(false)
   const corpusPopoverRef = useRef(null)
 
   const storedKey =
@@ -51,13 +54,28 @@ export default function Header({
     const handleClickOutside = (e) => {
       if (corpusPopoverRef.current && !corpusPopoverRef.current.contains(e.target)) {
         setIsCorpusOpen(false)
+        setConfirmDeleteAll(false)
       }
     }
     if (isCorpusOpen) {
       document.addEventListener('mousedown', handleClickOutside)
+    } else {
+      setConfirmDeleteAll(false)
     }
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [isCorpusOpen])
+
+  const handleConfirmDeleteAll = async () => {
+    if (!onDeleteAllPapers || isDeletingAll) return
+    setIsDeletingAll(true)
+    try {
+      await onDeleteAllPapers()
+      setConfirmDeleteAll(false)
+      setIsCorpusOpen(false)
+    } finally {
+      setIsDeletingAll(false)
+    }
+  }
 
   const handleApplySettings = (e) => {
     e.preventDefault()
@@ -118,8 +136,8 @@ export default function Header({
 
             {isCorpusOpen && (
               <div className="absolute left-0 mt-2 w-[460px] max-w-[92vw] rounded-xl bg-[#18181b] border border-[#27272a] shadow-2xl overflow-hidden z-50">
-                <div className="px-3.5 py-2.5 border-b border-[#27272a] bg-[#09090b]/60 flex items-center justify-between">
-                  <div>
+                <div className="px-3.5 py-2.5 border-b border-[#27272a] bg-[#09090b]/60 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
                     <p className="text-xs font-semibold text-[#f4f4f5]">
                       Uploaded Papers ({papers.length})
                     </p>
@@ -127,15 +145,49 @@ export default function Header({
                       Check papers to filter your chat answers, or click a title to read the PDF
                     </p>
                   </div>
-                  {selectedPaperIds.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => onClearPaperFilters?.()}
-                      className="text-[11px] font-medium text-[#818cf8] hover:text-[#a5b4fc] cursor-pointer shrink-0 ml-2"
-                    >
-                      Clear selection ({selectedPaperIds.length})
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2 shrink-0">
+                    {selectedPaperIds.length > 0 && !confirmDeleteAll && (
+                      <button
+                        type="button"
+                        onClick={() => onClearPaperFilters?.()}
+                        className="text-[11px] font-medium text-[#818cf8] hover:text-[#a5b4fc] cursor-pointer"
+                      >
+                        Clear ({selectedPaperIds.length})
+                      </button>
+                    )}
+                    {papers.length > 0 && onDeleteAllPapers && (
+                      confirmDeleteAll ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isDeletingAll}
+                            onClick={handleConfirmDeleteAll}
+                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer transition"
+                          >
+                            {isDeletingAll ? 'Deleting...' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeletingAll}
+                            onClick={() => setConfirmDeleteAll(false)}
+                            className="px-2 py-1 rounded bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-[11px] text-[#a1a1aa] hover:text-[#f4f4f5] cursor-pointer transition"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteAll(true)}
+                          className="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 hover:text-rose-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
+                          title="Delete all papers"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete All</span>
+                        </button>
+                      )
+                    )}
+                  </div>
                 </div>
 
                 <div className="max-h-[380px] overflow-y-auto divide-y divide-[#27272a]">
