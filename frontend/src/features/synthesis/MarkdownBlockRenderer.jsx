@@ -268,25 +268,57 @@ function renderInlineSegmentWithCitations(
   let lastIndex = 0
   let match
 
-  const findMatchingCitationObj = (rawPaperId, pageNum) => {
+  const matchesPaperId = (candPaperId, rawPaperId) => {
     const normalized = rawPaperId.startsWith('paper_') ? rawPaperId : `paper_${rawPaperId}`
     const stripped = rawPaperId.replace(/^paper_/, '')
     return (
-      citations.find(
-        (c) =>
-          (c.paper_id === rawPaperId ||
-            c.paper_id === normalized ||
-            c.paper_id?.replace(/^paper_/, '') === stripped) &&
-          Number(c.page) === pageNum
-      ) ||
-      citations.find(
-        (c) =>
-          c.paper_id === rawPaperId ||
-          c.paper_id === normalized ||
-          c.paper_id?.replace(/^paper_/, '') === stripped
-      ) ||
-      citations[0]
+      candPaperId === rawPaperId ||
+      candPaperId === normalized ||
+      candPaperId?.replace(/^paper_/, '') === stripped
     )
+  }
+
+  const buildCitationPayload = (rawPaperId, pageNum, contextBefore = '') => {
+    const samePageMatches = citations.filter(
+      (c) => matchesPaperId(c.paper_id, rawPaperId) && Number(c.page) === pageNum
+    )
+
+    if (samePageMatches.length === 1) {
+      return samePageMatches[0]
+    }
+    if (samePageMatches.length > 1) {
+      // Pick the paragraph chunk on this exact page whose snippet overlaps most with the surrounding sentence
+      const ctxWords = new Set(
+        (contextBefore.toLowerCase().match(/[a-z0-9]{3,}/g) || [])
+      )
+      let best = samePageMatches[0]
+      let bestScore = -1
+      for (const cand of samePageMatches) {
+        const snipWords = (cand.snippet || '').toLowerCase().match(/[a-z0-9]{3,}/g) || []
+        let score = 0
+        for (const w of snipWords) {
+          if (ctxWords.has(w)) score += 1
+        }
+        if (score > bestScore) {
+          bestScore = score
+          best = cand
+        }
+      }
+      return best
+    }
+
+    // Never reuse a different page's bounding box on pageNum — navigate to pageNum without a bogus box
+    const samePaper = citations.find((c) => matchesPaperId(c.paper_id, rawPaperId))
+    const resolvedPaperId =
+      samePaper?.paper_id ||
+      (rawPaperId.startsWith('paper_') ? rawPaperId : `paper_${rawPaperId}`)
+    return {
+      paper_id: resolvedPaperId,
+      paper_title: samePaper?.paper_title || rawPaperId,
+      page: pageNum,
+      section: null,
+      bbox: null,
+    }
   }
 
   while ((match = CITATION_REGEX.exec(textSlice)) !== null) {
@@ -298,6 +330,8 @@ function renderInlineSegmentWithCitations(
         </React.Fragment>
       )
     }
+
+    const localContext = textSlice.slice(Math.max(0, match.index - 220), match.index)
 
     if (match[1]) {
       // Bracketed group: [paper_a, Page 1; paper_b, Page 2]
@@ -320,14 +354,7 @@ function renderInlineSegmentWithCitations(
         }
 
         pageNums.forEach((pageNum, pIdx) => {
-          const matchedCitation = findMatchingCitationObj(rawPaperId, pageNum)
-          const resolvedPaperId =
-            matchedCitation?.paper_id ||
-            (rawPaperId.startsWith('paper_') ? rawPaperId : `paper_${rawPaperId}`)
-
-          const citationPayload = matchedCitation
-            ? { ...matchedCitation, page: pageNum }
-            : { paper_id: resolvedPaperId, paper_title: rawPaperId, page: pageNum, bbox: null }
+          const citationPayload = buildCitationPayload(rawPaperId, pageNum, localContext)
 
           parts.push(
             <button
@@ -335,11 +362,7 @@ function renderInlineSegmentWithCitations(
               type="button"
               onClick={() => onSelectCitation(citationPayload)}
               className="inline-flex items-center mx-0.5 px-1.5 py-0.5 rounded text-[11px] font-mono font-medium bg-[#6366f1]/15 text-[#818cf8] border border-[#6366f1]/30 hover:bg-[#6366f1]/25 hover:text-[#a5b4fc] hover:border-[#6366f1]/60 transition cursor-pointer align-super leading-none"
-              title={
-                matchedCitation
-                  ? `[${refNum}] ${matchedCitation.paper_title} — Page ${pageNum} (Click to open in PDF Reader)`
-                  : `[${refNum}] ${rawPaperId} — Page ${pageNum}`
-              }
+              title={`[${refNum}] ${citationPayload.paper_title} — Page ${pageNum} (Click to open in PDF Reader)`}
             >
               [{refNum}, p.{pageNum}]
             </button>
@@ -351,14 +374,7 @@ function renderInlineSegmentWithCitations(
       const rawPaperId = match[2]
       const pageNum = parseInt(match[3], 10)
       const refNum = registerPaperId(rawPaperId)
-      const matchedCitation = findMatchingCitationObj(rawPaperId, pageNum)
-      const resolvedPaperId =
-        matchedCitation?.paper_id ||
-        (rawPaperId.startsWith('paper_') ? rawPaperId : `paper_${rawPaperId}`)
-
-      const citationPayload = matchedCitation
-        ? { ...matchedCitation, page: pageNum }
-        : { paper_id: resolvedPaperId, paper_title: rawPaperId, page: pageNum, bbox: null }
+      const citationPayload = buildCitationPayload(rawPaperId, pageNum, localContext)
 
       parts.push(
         <button

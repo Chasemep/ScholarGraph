@@ -32,13 +32,20 @@ from backend.storage.file_store import file_store
 _PDFIUM_LOCK = threading.Lock()
 
 
-def _extract_words_from_pdfium_page(page: Any) -> Tuple[float, float, List[Dict[str, Any]]]:
-    """Extract word-level bounding boxes from a PDFium page without parsing vector graphics.
+def _extract_words_from_pdfium_page(
+    page: Any,
+    rotated_out: Optional[List[str]] = None,
+) -> Tuple[float, float, List[Dict[str, Any]]]:
+    """Extract horizontal word-level bounding boxes from a PDFium page without parsing vector graphics.
 
     PDFs with dense vectorized plots (e.g. cosmology/MCMC figures) can contain hundreds of
     thousands of curve/path objects that stall pure-Python pdfminer/pdfplumber parsers for
     minutes per page. PDFium extracts character Unicode codepoints and font boxes in C++
     while skipping vector drawing instructions completely.
+
+    Rotated margin text (such as vertical 90-degree arXiv left-margin stamps) is excluded from
+    spatial body words so it never pollutes paragraph text or stretches bounding boxes into the
+    left margin; its characters are optionally appended to ``rotated_out`` for year/DOI extraction.
     """
     page_w, page_h = page.get_size()
     page_w = float(page_w or 612.0)
@@ -63,6 +70,7 @@ def _extract_words_from_pdfium_page(page: Any) -> Tuple[float, float, List[Dict[
 
         raw_tp = tp.raw
         get_unicode = pdfium_c.FPDFText_GetUnicode
+        get_angle = getattr(pdfium_c, "FPDFText_GetCharAngle", None)
         get_charbox = tp.get_charbox
 
         words: List[Dict[str, Any]] = []
@@ -97,6 +105,21 @@ def _extract_words_from_pdfium_page(page: Any) -> Tuple[float, float, List[Dict[
             if code == 0:
                 continue
             ch = chr(code)
+
+            # Skip rotated vertical text (e.g., arXiv left-margin stamps at ~pi/2 rad)
+            if get_angle is not None:
+                try:
+                    angle = float(get_angle(raw_tp, ci))
+                    if abs(angle) > 0.35:
+                        _flush_word()
+                        prev_x1 = None
+                        prev_y_mid = None
+                        if rotated_out is not None:
+                            rotated_out.append(ch)
+                        continue
+                except Exception:
+                    pass
+
             if ch.isspace() or code in (0x00A0, 0xFFFE, 0xFFFF):
                 _flush_word()
                 prev_x1 = None
@@ -146,7 +169,10 @@ def _extract_words_from_pdfium_page(page: Any) -> Tuple[float, float, List[Dict[
         tp.close()
 
 
-def _extract_pages_words(resolved_path: Path) -> List[Tuple[float, float, List[Dict[str, Any]]]]:
+def _extract_pages_words(
+    resolved_path: Path,
+    page1_margin_out: Optional[List[str]] = None,
+) -> List[Tuple[float, float, List[Dict[str, Any]]]]:
     """Extract (page_w, page_h, words) for every page using PDFium with pdfplumber fallback."""
     if pdfium is not None and pdfium_c is not None:
         try:
@@ -158,7 +184,8 @@ def _extract_pages_words(resolved_path: Path) -> List[Tuple[float, float, List[D
                     for idx in range(n_pages):
                         page = doc[idx]
                         try:
-                            pages_out.append(_extract_words_from_pdfium_page(page))
+                            rot_buf = page1_margin_out if idx == 0 else None
+                            pages_out.append(_extract_words_from_pdfium_page(page, rotated_out=rot_buf))
                         finally:
                             page.close()
                 finally:
@@ -185,114 +212,159 @@ def _extract_pages_words(resolved_path: Path) -> List[Tuple[float, float, List[D
     return pages_out
 
 
-def _detect_and_order_columns(words: List[Dict[str, Any]], page_width: float) -> List[List[Dict[str, Any]]]:
-    """Detect whether a page uses a two-column layout and return ordered visual lines.
+def _classify_horizontal_row(
+    row: List[Dict[str, Any]],
+    midpoint: float,
+    gutter_tol: float,
+    gutter_min_gap: float,
+) -> str:
+    """Classify a horizontal visual line as 'left', 'right', 'gutter_split', or 'spans_center'."""
+    row_min_x = min(float(w["x0"]) for w in row)
+    row_max_x = max(float(w["x1"]) for w in row)
+    if row_max_x <= midpoint + gutter_tol:
+        return "left"
+    if row_min_x >= midpoint - gutter_tol:
+        return "right"
 
-    In two-column academic papers, words in the left column (x1 <= midpoint + margin)
-    must be read top-to-bottom before words in the right column (x0 >= midpoint - margin),
-    while full-width headers/titles at the top span across the midpoint.
+    # Any single word straddling the center means this line flows continuously across the page
+    if any(float(w["x0"]) < midpoint - 1.5 and float(w["x1"]) > midpoint + 1.5 for w in row):
+        return "spans_center"
+
+    # Find the horizontal gap between the rightmost left-side word and leftmost right-side word
+    left_side = [w for w in row if (float(w["x0"]) + float(w["x1"])) * 0.5 <= midpoint]
+    right_side = [w for w in row if (float(w["x0"]) + float(w["x1"])) * 0.5 > midpoint]
+    if left_side and right_side:
+        gap = min(float(w["x0"]) for w in right_side) - max(float(w["x1"]) for w in left_side)
+        if gap >= gutter_min_gap:
+            return "gutter_split"
+    return "spans_center"
+
+
+def _detect_and_order_columns_with_regions(
+    words: List[Dict[str, Any]],
+    page_width: float,
+) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """Detect single- vs two-column layouts line-by-line and return (region, line_words) pairs.
+
+    Preserves full-width headers/titles/abstracts above the two-column body intact (never slicing
+    titles or full-width abstracts in half), splits two-column body rows cleanly at the gutter into
+    left-column then right-column reading order, and tags every line with its layout region so
+    chunking never merges across columns or full-width headers.
     """
     if not words:
         return []
 
     full_page_lines = _group_words_into_lines(words)
     if len(words) < 40:
-        return full_page_lines
+        return [("body", row) for row in full_page_lines]
 
     midpoint = page_width / 2.0
     gutter_tol = page_width * 0.025
+    gutter_min_gap = max(10.0, page_width * 0.018)
 
-    # Check if horizontal rows flow continuously across the page center (single-column layout).
-    # In a single-column page, body lines have words on both sides of `midpoint` separated by
-    # normal word spacing (< 9.5pt) or a word straddling the center.
-    # In a two-column page, the left and right columns are separated by a vertical gutter (>= 10pt).
-    continuous_center_rows = 0
+    row_kinds = [
+        _classify_horizontal_row(row, midpoint, gutter_tol, gutter_min_gap)
+        for row in full_page_lines
+    ]
+
+    # Count continuous vs gutter-split body rows (below top ~20% title/header area)
+    body_continuous = 0
     gutter_split_rows = 0
-
-    for row in full_page_lines:
-        if len(row) < 4:
-            continue
+    left_only_rows = 0
+    right_only_rows = 0
+    for row, kind in zip(full_page_lines, row_kinds):
         row_top = min(float(w["top"]) for w in row)
-        if row_top < page_width * 0.22:
-            continue
-        row_min_x = min(float(w["x0"]) for w in row)
-        row_max_x = max(float(w["x1"]) for w in row)
-        if not (row_min_x < midpoint - page_width * 0.08 and row_max_x > midpoint + page_width * 0.08):
-            continue
+        if kind == "gutter_split" and len(row) >= 2:
+            gutter_split_rows += 1
+        elif kind == "left":
+            left_only_rows += 1
+        elif kind == "right":
+            right_only_rows += 1
+        elif kind == "spans_center" and len(row) >= 4 and row_top >= page_width * 0.22:
+            body_continuous += 1
 
-        # Check words around the center region [midpoint - 25pt, midpoint + 25pt]
-        straddles_center = any(
-            float(w["x0"]) < midpoint - 1.5 and float(w["x1"]) > midpoint + 1.5
-            for w in row
-        )
-        if straddles_center:
-            continuous_center_rows += 1
-            continue
-
-        # Find the gap between consecutive words that crosses midpoint
-        center_gap = None
-        for idx in range(len(row) - 1):
-            w_left = row[idx]
-            w_right = row[idx + 1]
-            if float(w_left["x1"]) <= midpoint + gutter_tol and float(w_right["x0"]) >= midpoint - gutter_tol:
-                center_gap = float(w_right["x0"]) - float(w_left["x1"])
-                break
-
-        if center_gap is not None:
-            if center_gap < max(9.5, page_width * 0.017):
-                continuous_center_rows += 1
-            else:
-                gutter_split_rows += 1
-
-    # If multiple body lines flow continuously across the midpoint with normal word spacing,
-    # the page is single-column.
-    if continuous_center_rows >= 3 and continuous_center_rows >= gutter_split_rows:
-        return full_page_lines
-
-    header_words: List[Dict[str, Any]] = []
-    left_words: List[Dict[str, Any]] = []
-    right_words: List[Dict[str, Any]] = []
-    spanning_words: List[Dict[str, Any]] = []
-
-    for w in words:
-        x0 = float(w["x0"])
-        x1 = float(w["x1"])
-        top = float(w["top"])
-
-        if x1 <= midpoint + gutter_tol:
-            left_words.append(w)
-        elif x0 >= midpoint - gutter_tol:
-            right_words.append(w)
-        else:
-            if top < page_width * 0.28:
-                header_words.append(w)
-            else:
-                spanning_words.append(w)
-
-    total = len(words)
+    # Single-column page if body lines flow continuously across center or lack a clear column gutter
     is_two_column = (
-        total >= 40
-        and len(left_words) >= total * 0.20
-        and len(right_words) >= total * 0.20
-        and len(spanning_words) <= total * 0.12
-        and gutter_split_rows >= 2
+        gutter_split_rows >= 3
+        and gutter_split_rows >= body_continuous
+    ) or (
+        gutter_split_rows >= 2
+        and (left_only_rows + gutter_split_rows) >= 5
+        and (right_only_rows + gutter_split_rows) >= 5
+        and body_continuous <= 2
     )
+    if not is_two_column:
+        return [("body", row) for row in full_page_lines]
 
-    if is_two_column:
-        for sw in spanning_words:
-            center_x = (float(sw["x0"]) + float(sw["x1"])) / 2.0
-            if center_x <= midpoint:
-                left_words.append(sw)
-            else:
-                right_words.append(sw)
+    # Find where the two-column body begins: the first cluster of >= 2 gutter-split rows within
+    # 6 lines of each other (so lone page-top running headers like "Journal Name ... DOI" above a
+    # full-width Title and full-width Abstract do NOT prematurely trigger column splitting!).
+    first_split_idx = len(full_page_lines)
+    for i, k in enumerate(row_kinds):
+        if k == "gutter_split" and len(full_page_lines[i]) >= 2:
+            nearby_splits = sum(
+                1
+                for j in range(i + 1, min(len(row_kinds), i + 7))
+                if row_kinds[j] == "gutter_split" and len(full_page_lines[j]) >= 2
+            )
+            if nearby_splits >= 1:
+                first_split_idx = i
+                break
+    if first_split_idx == len(full_page_lines):
+        first_split_idx = next(
+            (i for i, k in enumerate(row_kinds) if k == "gutter_split" and len(full_page_lines[i]) >= 2),
+            len(full_page_lines),
+        )
+    two_col_start_idx = first_split_idx
+    while two_col_start_idx > 0:
+        prev_idx = two_col_start_idx - 1
+        if row_kinds[prev_idx] not in ("left", "right"):
+            break
+        # Don't pull the trailing short line of a full-width abstract (immediately preceded by spans_center)
+        # into the left column — keep it attached to the full-width header/abstract!
+        if prev_idx > 0 and row_kinds[prev_idx - 1] == "spans_center":
+            prev_prev_bot = max(float(w["bottom"]) for w in full_page_lines[prev_idx - 1])
+            prev_top = min(float(w["top"]) for w in full_page_lines[prev_idx])
+            if prev_top - prev_prev_bot <= 14.0:
+                break
+        prev_bot = max(float(w["bottom"]) for w in full_page_lines[prev_idx])
+        next_top = min(float(w["top"]) for w in full_page_lines[two_col_start_idx])
+        if next_top - prev_bot > 26.0:
+            break
+        two_col_start_idx = prev_idx
 
-        lines: List[List[Dict[str, Any]]] = []
-        lines.extend(_group_words_into_lines(header_words))
-        lines.extend(_group_words_into_lines(left_words))
-        lines.extend(_group_words_into_lines(right_words))
-        return lines
+    header_lines: List[Tuple[str, List[Dict[str, Any]]]] = []
+    left_lines: List[Tuple[str, List[Dict[str, Any]]]] = []
+    right_lines: List[Tuple[str, List[Dict[str, Any]]]] = []
+    spanning_lines: List[Tuple[str, List[Dict[str, Any]]]] = []
 
-    return full_page_lines
+    for idx, (row, kind) in enumerate(zip(full_page_lines, row_kinds)):
+        if idx < two_col_start_idx:
+            header_lines.append(("header", row))
+            continue
+
+        if kind == "spans_center":
+            # Keep full-width equations, tables, and captions intact rather than splitting them in half
+            spanning_lines.append(("spanning", row))
+        elif kind == "left":
+            left_lines.append(("left", row))
+        elif kind == "right":
+            right_lines.append(("right", row))
+        else:
+            # gutter_split: split cleanly into left-column line and right-column line
+            l_words = [w for w in row if (float(w["x0"]) + float(w["x1"])) * 0.5 <= midpoint]
+            r_words = [w for w in row if (float(w["x0"]) + float(w["x1"])) * 0.5 > midpoint]
+            if l_words:
+                left_lines.append(("left", l_words))
+            if r_words:
+                right_lines.append(("right", r_words))
+
+    return header_lines + left_lines + right_lines + spanning_lines
+
+
+def _detect_and_order_columns(words: List[Dict[str, Any]], page_width: float) -> List[List[Dict[str, Any]]]:
+    """Detect whether a page uses a two-column layout and return ordered visual lines."""
+    return [line for _, line in _detect_and_order_columns_with_regions(words, page_width)]
 
 
 def _group_words_into_lines(words: List[Dict[str, Any]], y_tol: float = 4.5) -> List[List[Dict[str, Any]]]:
@@ -300,7 +372,7 @@ def _group_words_into_lines(words: List[Dict[str, Any]], y_tol: float = 4.5) -> 
     if not words:
         return []
 
-    sorted_words = sorted(words, key=lambda w: (round(float(w["top"]) / y_tol), float(w["x0"])))
+    sorted_words = sorted(words, key=lambda w: (float(w["top"]), float(w["x0"])))
     lines: List[List[Dict[str, Any]]] = []
     cur_line: List[Dict[str, Any]] = []
     cur_top: Optional[float] = None
@@ -466,6 +538,7 @@ def extract_bibliographic_metadata(
     first_page_lines: List[List[Dict[str, Any]]],
     total_pages: int,
     paper_id_override: Optional[str] = None,
+    page1_margin_text: str = "",
 ) -> PaperMetadata:
     """Extract paper title, authors, publication year, DOI, and abstract from PDF metadata & page 1."""
     pypdf_title = ""
@@ -572,10 +645,11 @@ def extract_bibliographic_metadata(
     if not authors:
         authors = ["Unknown Author"]
 
-    # Year heuristic: prioritize exact arXiv stamp (page 1 or filename) > header date > PDF CreationDate > page-1 fallback
+    # Year heuristic: prioritize exact arXiv stamp (page 1, rotated margin stamp, or filename) > header date > PDF CreationDate > page-1 fallback
     page1_full = "\n".join(line_strings)
     year: Optional[int] = (
-        _extract_year_from_arxiv_id(page1_full)
+        _extract_year_from_arxiv_id(page1_margin_text)
+        or _extract_year_from_arxiv_id(page1_full)
         or _extract_year_from_arxiv_id(pdf_path.name)
     )
     if year is None:
@@ -616,7 +690,11 @@ def extract_bibliographic_metadata(
     if doi_match:
         doi = doi_match.group(1)
     else:
-        arxiv_match = re.search(r"arXiv:(\d{4}\.\d{4,5})", page1_full, flags=re.IGNORECASE)
+        arxiv_match = re.search(
+            r"arXiv:(\d{4}\.\d{4,5}|[a-z\-]+/\d{7})",
+            f"{page1_margin_text}\n{page1_full}",
+            flags=re.IGNORECASE,
+        )
         if arxiv_match:
             doi = f"10.48550/arXiv.{arxiv_match.group(1)}"
 
@@ -653,6 +731,48 @@ def extract_bibliographic_metadata(
     )
 
 
+def _is_page1_title_or_boilerplate_block(
+    cleaned_text: str,
+    block_words: List[Dict[str, Any]],
+    page_h: float,
+    paper_title: str,
+) -> bool:
+    """Detect pure title/author/email/permission banner blocks on Page 1 so citations highlight prose, not titles."""
+    if not cleaned_text or not block_words:
+        return False
+    tl = cleaned_text.lower()
+    # Copyright / attribution / journal banner lines at the very top of Page 1
+    if any(
+        b in tl
+        for b in (
+            "provided proper attribution",
+            "grants permission to reproduce",
+            "all rights reserved",
+            "the astrophysical journal letters",
+            "published by the american astronomical",
+            "creative commons attribution",
+        )
+    ) and len(cleaned_text.split()) < 45:
+        return True
+
+    # Emails / author-affiliation blocks (contain multiple '@' or mostly proper names/affiliations without prose sentences)
+    if tl.count("@") >= 2 and len(cleaned_text.split()) < 75:
+        return True
+
+    # Title + author block near top of Page 1 without normal multi-sentence body prose
+    min_y_ratio = min(float(w["top"]) for w in block_words) / max(1.0, page_h)
+    if min_y_ratio < 0.32 and len(cleaned_text.split()) < 65:
+        base_title = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", paper_title or "").strip().lower()
+        # Check if the block starts with the paper title and has fewer than 2 normal prose sentences
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned_text) if len(s.split()) >= 10]
+        if base_title and len(base_title) >= 12 and base_title[:25] in tl and len(sentences) == 0:
+            return True
+        if "@" in tl and len(sentences) == 0:
+            return True
+
+    return False
+
+
 class HierarchicalPDFParser:
     """Parses scientific PDFs into section-labeled TextChunks with normalized bounding boxes."""
 
@@ -681,19 +801,22 @@ class HierarchicalPDFParser:
         chunk_counter = 0
         current_section = "Abstract"
 
-        pages_data = _extract_pages_words(resolved_path)
+        page1_margin_chars: List[str] = []
+        pages_data = _extract_pages_words(resolved_path, page1_margin_out=page1_margin_chars)
         total_pages = len(pages_data)
         if total_pages == 0:
             raise ValueError(f"PDF '{resolved_path.name}' contains 0 pages")
 
         first_page_w, _, first_page_words = pages_data[0]
-        first_page_lines = _detect_and_order_columns(first_page_words, first_page_w)
+        first_page_region_lines = _detect_and_order_columns_with_regions(first_page_words, first_page_w)
+        first_page_lines = [line for _, line in first_page_region_lines]
 
         paper_meta = paper_metadata_override or extract_bibliographic_metadata(
             resolved_path,
             first_page_lines,
             total_pages=total_pages,
             paper_id_override=paper_id_override,
+            page1_margin_text="".join(page1_margin_chars),
         )
 
         for page_idx, (page_w, page_h, words) in enumerate(pages_data):
@@ -701,16 +824,17 @@ class HierarchicalPDFParser:
             if not words:
                 continue
 
-            lines = (
-                first_page_lines
+            region_lines = (
+                first_page_region_lines
                 if page_idx == 0
-                else _detect_and_order_columns(words, page_w)
+                else _detect_and_order_columns_with_regions(words, page_w)
             )
 
             current_block_words: List[Dict[str, Any]] = []
             current_word_count = 0
             prev_line_bottom: Optional[float] = None
             prev_line_x0: Optional[float] = None
+            prev_region: Optional[str] = None
 
             def _flush_chunk(block_words: List[Dict[str, Any]], sec_name: str) -> None:
                 nonlocal chunk_counter
@@ -722,10 +846,33 @@ class HierarchicalPDFParser:
                 if len(word_list) < self.min_chunk_words:
                     return
 
-                x0 = min(0.98, max(0.0, min(float(w["x0"]) for w in block_words) / page_w))
-                y0 = min(0.98, max(0.0, min(float(w["top"]) for w in block_words) / page_h))
-                x1 = min(1.0, max(float(w["x1"]) for w in block_words) / page_w)
-                y1 = min(1.0, max(float(w["bottom"]) for w in block_words) / page_h)
+                # Skip pure Page-1 title/author/permission banners so citations highlight actual content
+                if page_num == 1 and _is_page1_title_or_boilerplate_block(
+                    cleaned_str, block_words, page_h, paper_meta.title
+                ):
+                    return
+
+                # Compute tight bbox from spatially contiguous words (reject stray vertical outliers > 48pt away)
+                bbox_words = block_words
+                if len(block_words) >= 8:
+                    tops = sorted(float(w["top"]) for w in block_words)
+                    # Trim any isolated top/bottom outlier separated by > 48pt from its neighbor
+                    low_cut = tops[0]
+                    for ti in range(min(3, len(tops) - 1)):
+                        if tops[ti + 1] - tops[ti] > 48.0:
+                            low_cut = tops[ti + 1]
+                    high_cut = tops[-1]
+                    for ti in range(len(tops) - 1, max(len(tops) - 4, 0), -1):
+                        if tops[ti] - tops[ti - 1] > 48.0:
+                            high_cut = tops[ti - 1]
+                    filtered = [w for w in block_words if low_cut - 1.0 <= float(w["top"]) <= high_cut + 1.0]
+                    if len(filtered) >= max(4, len(block_words) // 2):
+                        bbox_words = filtered
+
+                x0 = min(0.98, max(0.0, min(float(w["x0"]) for w in bbox_words) / page_w))
+                y0 = min(0.98, max(0.0, min(float(w["top"]) for w in bbox_words) / page_h))
+                x1 = min(1.0, max(float(w["x1"]) for w in bbox_words) / page_w)
+                y1 = min(1.0, max(float(w["bottom"]) for w in bbox_words) / page_h)
 
                 x0_val = round(x0, 4)
                 y0_val = round(y0, 4)
@@ -752,7 +899,7 @@ class HierarchicalPDFParser:
                 )
                 chunk_counter += 1
 
-            for line in lines:
+            for region, line in region_lines:
                 line_raw = " ".join(str(w["text"]) for w in line).strip()
                 line_top = min(float(w["top"]) for w in line)
                 line_bottom = max(float(w["bottom"]) for w in line)
@@ -766,23 +913,33 @@ class HierarchicalPDFParser:
                     current_section = detected_section
                     prev_line_bottom = line_bottom
                     prev_line_x0 = line_x0
+                    prev_region = region
                     continue
 
-                # Detect column switch (when x0 jumps from left column to right column and y jumps upward)
-                column_switched = (
-                    prev_line_bottom is not None
-                    and prev_line_x0 is not None
-                    and (line_top < prev_line_bottom - 40.0)
-                    and abs(line_x0 - prev_line_x0) > page_w * 0.25
-                )
+                region_changed = prev_region is not None and region != prev_region
                 vertical_gap = (
                     (line_top - prev_line_bottom) if prev_line_bottom is not None else 0.0
                 )
+                # Unconditionally break on column/region switches, upward jumps, or large whitespace/figure gaps
+                hard_layout_break = (
+                    region_changed
+                    or vertical_gap < -15.0
+                    or vertical_gap > 20.0
+                )
+                # Prefer breaking at a sentence boundary once past target_chunk_words so paragraphs aren't sliced mid-sentence
+                prev_ends_sentence = (
+                    bool(current_block_words)
+                    and str(current_block_words[-1].get("text", "")).rstrip("\"'”’)]").endswith((".", "!", "?"))
+                )
+                size_break = (
+                    (current_word_count >= self.target_chunk_words and prev_ends_sentence)
+                    or (current_word_count + len(line) > self.max_chunk_words)
+                )
 
                 if (
-                    column_switched
+                    hard_layout_break
                     or (vertical_gap > 11.0 and current_word_count >= self.min_chunk_words)
-                    or (current_word_count + len(line) > self.max_chunk_words)
+                    or size_break
                 ):
                     _flush_chunk(current_block_words, current_section)
                     current_block_words = list(line)
@@ -793,6 +950,7 @@ class HierarchicalPDFParser:
 
                 prev_line_bottom = line_bottom
                 prev_line_x0 = line_x0
+                prev_region = region
 
             _flush_chunk(current_block_words, current_section)
 

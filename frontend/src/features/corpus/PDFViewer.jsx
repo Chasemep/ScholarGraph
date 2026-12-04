@@ -85,20 +85,28 @@ function PDFPageItem({
       </div>
 
       {/* Citation Bounding-Box Highlight Overlay */}
-      {showHighlight && (
-        <div
-          ref={highlightRef}
-          data-testid="pdf-bbox-highlight"
-          style={{
-            position: 'absolute',
-            left: `${Math.max(0, activeCitation.bbox.x * 100 - 1)}%`,
-            top: `${Math.max(0, activeCitation.bbox.y * 100 - 0.5)}%`,
-            width: `${Math.min(100, activeCitation.bbox.width * 100 + 2)}%`,
-            height: `${Math.min(100, activeCitation.bbox.height * 100 + 1.5)}%`,
-          }}
-          className="pointer-events-none rounded-md bg-indigo-500/25 border-2 border-[#6366f1] shadow-[0_0_20px_rgba(99,102,241,0.55)] transition-all duration-300"
-        />
-      )}
+      {showHighlight && (() => {
+        const padX = 0.4
+        const padY = 0.3
+        const leftPct = Math.max(0, activeCitation.bbox.x * 100 - padX)
+        const topPct = Math.max(0, activeCitation.bbox.y * 100 - padY)
+        const widthPct = Math.min(100 - leftPct, activeCitation.bbox.width * 100 + padX * 2)
+        const heightPct = Math.min(100 - topPct, activeCitation.bbox.height * 100 + padY * 2)
+        return (
+          <div
+            ref={highlightRef}
+            data-testid="pdf-bbox-highlight"
+            style={{
+              position: 'absolute',
+              left: `${leftPct}%`,
+              top: `${topPct}%`,
+              width: `${widthPct}%`,
+              height: `${heightPct}%`,
+            }}
+            className="pointer-events-none rounded-md bg-indigo-500/25 border-2 border-[#6366f1] shadow-[0_0_20px_rgba(99,102,241,0.55)] transition-all duration-300"
+          />
+        )
+      })()}
     </div>
   )
 }

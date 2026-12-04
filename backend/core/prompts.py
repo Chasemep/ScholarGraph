@@ -17,6 +17,7 @@ Rules:
    (e.g., delays, communication weights, propagation speed), and main results/conditions (e.g., flocking conditions,
    asymptotic velocity). Then summarize the differences clearly (a markdown table is encouraged).
 4. Every claim MUST include an inline citation token in the exact format [paper_id, Page X] for the passage(s) it relies on.
+   ONLY cite exact [paper_id, Page X] tags shown in the EXCERPT headers below — NEVER invent, guess, or recall page numbers from memory.
    Always use the full paper_id exactly as given (e.g. [paper_cuckersmale_with_delay, Page 2]); never write [Page X] alone,
    never use numbers like [1], and never combine sources in one bracket — write [paper_a, Page 1] [paper_b, Page 2] instead.
    Write math in LaTeX ($...$ inline, $$...$$ display). Never use raw HTML tags (such as <h4>, <strong>, <em>, <br>); write standard Markdown only (####, **, *, list bullets, markdown tables).
