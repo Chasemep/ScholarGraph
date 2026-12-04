@@ -16,6 +16,10 @@ class CitationToken(BaseModel):
     chunk_id: str = Field(..., min_length=1, description="Unique source chunk identifier")
     section: str = Field(default="Body", description="Section title in the paper")
     snippet: str = Field(default="", description="Verbatim excerpt from the source chunk")
+    match_text: str = Field(
+        default="",
+        description="Full source chunk text used for exact inline claim-to-chunk highlight matching",
+    )
     relevance_score: float = Field(..., ge=0.0, le=1.0, description="Normalized relevance confidence score [0.0 - 1.0]")
 
 

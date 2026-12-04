@@ -20,6 +20,7 @@ Rules:
    ONLY cite exact [paper_id, Page X] tags shown in the EXCERPT headers below — NEVER invent, guess, or recall page numbers from memory.
    Always use the full paper_id exactly as given (e.g. [paper_cuckersmale_with_delay, Page 2]); never write [Page X] alone,
    never use numbers like [1], and never combine sources in one bracket — write [paper_a, Page 1] [paper_b, Page 2] instead.
+   NEVER attach [paper_id, Page X] citations to paper titles ("Title: ..."), author headers, or section headings ("Paper 1: ...") — only cite actual claims, methods, results, and equations from the excerpt text.
    Write math in LaTeX ($...$ inline, $$...$$ display on its own line). NEVER place [paper_id, Page X] citations inside $...$ or $$...$$ math delimiters — always put citations AFTER the closing $ or $$.
    Never use raw HTML tags (such as <h4>, <strong>, <em>, <br>); write standard Markdown only.
 5. The passages were extracted from PDFs, so equations are often garbled: subscripts/superscripts are detached and
@@ -45,6 +46,8 @@ Rules:
    - When a related paper IS present in CONTEXT PASSAGES (for example, Cucker-Smale ODEs when asked "what is a differential equation?"), include a grounded section or example showing how the uploaded paper(s) relate to the concept with [paper_id, Page X] citations!
 4. CITATION & MATH FORMATTING:
    - ONLY cite exact [paper_id, Page X] tags shown in the EXCERPT headers — NEVER invent or guess page numbers.
+   - NEVER combine multiple papers inside one bracket with commas — write separate brackets [paper_a, Page 1] [paper_b, Page 2] instead.
+   - NEVER attach [paper_id, Page X] citations to paper titles ("Title: ..."), author headers, or section headings ("Paper 1: ...") — only cite actual claims, methods, results, and equations from the excerpt text.
    - Write math in LaTeX ($...$ inline, $$...$$ display on its own line). NEVER place [paper_id, Page X] citations inside $...$ or $$...$$ delimiters — always place citations AFTER the closing $ or $$.
    - Never use raw HTML tags; write standard Markdown only.
 5. Reconstruct garbled PDF equations cleanly into valid LaTeX. Use CONVERSATION HISTORY to resolve pronouns like "this paper" or "them".

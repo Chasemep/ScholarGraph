@@ -374,6 +374,171 @@ function renderInlineSegmentWithCitations(
   return renderWithUngroundedHighlights(textSlice, citations, onSelectCitation, registerPaperId, prefixKey)
 }
 
+const CITATION_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'with', 'that', 'this', 'from', 'have', 'been',
+  'into', 'such', 'also', 'their', 'which', 'where', 'when', 'what', 'how',
+  'can', 'was', 'were', 'has', 'not', 'but', 'its', 'our', 'they', 'them',
+  'these', 'those', 'than', 'then', 'more', 'most', 'some', 'each', 'both',
+  'between', 'using', 'used', 'use', 'based', 'paper', 'model', 'models',
+  'study', 'show', 'shows', 'shown', 'results', 'approach', 'method',
+])
+
+const LATEX_TO_UNICODE = [
+  [/\\alpha\b/g, ' α '],
+  [/\\beta\b/g, ' β '],
+  [/\\gamma\b/g, ' γ '],
+  [/\\delta\b/g, ' δ '],
+  [/\\epsilon\b|\\varepsilon\b/g, ' ε '],
+  [/\\eta\b/g, ' η '],
+  [/\\theta\b/g, ' θ '],
+  [/\\lambda\b/g, ' λ '],
+  [/\\mu\b/g, ' μ '],
+  [/\\nu\b/g, ' ν '],
+  [/\\xi\b/g, ' ξ '],
+  [/\\pi\b/g, ' π '],
+  [/\\rho\b/g, ' ρ '],
+  [/\\sigma\b/g, ' σ '],
+  [/\\tau\b/g, ' τ '],
+  [/\\phi\b/g, ' φ '],
+  [/\\psi\b/g, ' ψ '],
+  [/\\omega\b/g, ' ω '],
+  [/\\sum\b/g, ' ∑ '],
+  [/\\neq\b/g, ' ≠ '],
+  [/\\leq\b/g, ' ≤ '],
+  [/\\geq\b/g, ' ≥ '],
+]
+
+function normalizeMathForMatching(raw = '') {
+  let s = raw
+  for (const [rx, rep] of LATEX_TO_UNICODE) {
+    s = s.replace(rx, rep)
+  }
+  s = s.replace(
+    /\\(?:frac|left|right|quad|qquad|text|mathrm|mathbf|bar|tilde|hat|vec|dot|overline|underline|big|Big|langle|rangle)\b/g,
+    ' '
+  )
+  s = s.replace(/([A-Za-z]{1,2})_\{?([A-Za-z0-9]{1,3})\}?/g, '$1$2')
+  return s.replace(/[{}^\\$]/g, ' ')
+}
+
+function extractFocusedClaimContext(textSlice, matchIndex) {
+  let win = textSlice.slice(Math.max(0, matchIndex - 340), matchIndex).trimEnd()
+  if (!win) return ''
+  // If citation directly follows a display math block, match on that exact equation
+  if (/\$\$(?:\s*\(\d+\))?\s*$/.test(win)) {
+    const dispMatch = win.match(/\$\$[\s\S]+?\$\$(?:\s*\(\d+\))?\s*$/)
+    if (dispMatch) return dispMatch[0]
+  }
+  // Otherwise trim after the previous citation bracket so prior sentences don't bleed in
+  const lastClose = win.lastIndexOf(']')
+  if (lastClose >= 0 && win.length - lastClose > 28) {
+    win = win.slice(lastClose + 1).replace(/^[\s.,:;\-]+/, '')
+  }
+  const lines = win.split('\n').map((l) => l.trim()).filter(Boolean)
+  if (lines.length > 0 && lines[lines.length - 1].length >= 28) {
+    return lines[lines.length - 1]
+  }
+  return win.slice(-260)
+}
+
+function scoreClaimAgainstCandidate(claimContext, cand) {
+  const fullText = cand.match_text || cand.snippet || ''
+  if (!claimContext || !fullText) return 0
+
+  const claimLower = claimContext.toLowerCase()
+  const chunkLower = fullText.toLowerCase()
+
+  const proseWithoutLatex = claimLower.replace(/\\[a-z]+/g, '')
+  const isDisplayMath =
+    claimContext.includes('$$') ||
+    (/\\(?:frac|sum|alpha|beta|tau|xi|sigma|langle|bar|tilde)/.test(claimContext) &&
+      (proseWithoutLatex.match(/\b[a-z]{4,}\b/g) || []).length <= 6)
+
+  // 1. Stopword-filtered content word overlap against FULL chunk text
+  const ctxWords = new Set(
+    (claimLower.match(/[a-z0-9]{3,}/g) || []).filter((w) => !CITATION_STOPWORDS.has(w))
+  )
+  const chunkWords = new Set(
+    (chunkLower.match(/[a-z0-9]{3,}/g) || []).filter((w) => !CITATION_STOPWORDS.has(w))
+  )
+  let score = 0
+  for (const w of ctxWords) {
+    if (chunkWords.has(w)) {
+      score += w.length >= 6 ? 1.5 : 1.0
+    }
+  }
+
+  // 2. Exact numeric / percentage / benchmark matches (e.g. 80.5%, 7.7%, 28.4)
+  const ctxNums = new Set(
+    (claimLower.match(/\b\d+(?:\.\d+)?%?\b/g) || []).filter(
+      (n) => n.replace('%', '').length >= 2 || n.includes('.') || n.includes('%')
+    )
+  )
+  const chunkNums = new Set(
+    (chunkLower.match(/\b\d+(?:\.\d+)?%?\b/g) || []).filter(
+      (n) => n.replace('%', '').length >= 2 || n.includes('.') || n.includes('%')
+    )
+  )
+  for (const n of ctxNums) {
+    if (chunkNums.has(n)) score += 2.5
+  }
+
+  // 3. Equation tag matching: (1), (2), (3)
+  const ctxEqTags = new Set(
+    Array.from(claimContext.matchAll(/\((\d{1,2})\)/g), (m) => m[1])
+  )
+  const chunkEqTags = new Set(
+    Array.from(fullText.matchAll(/\((\d{1,2})\)/g), (m) => m[1])
+  )
+  if (ctxEqTags.size > 0) {
+    let eqHits = 0
+    for (const tag of ctxEqTags) {
+      if (chunkEqTags.has(tag)) eqHits += 1
+    }
+    if (eqHits > 0) score += 5.0 * eqHits
+    else if (chunkEqTags.size > 0) score -= 2.0
+  }
+
+  // 4. Math / LaTeX-to-PDF identifier & Greek/operator matching
+  const normClaim = normalizeMathForMatching(claimContext)
+  const normChunk = normalizeMathForMatching(fullText)
+  const getMathIds = (s) => {
+    const ids = new Set(s.toLowerCase().match(/\b(?:d[a-z]{1,2}|[a-z][ijkn0-9]{1,2}|[a-z]{1,2}ij)\b/g) || [])
+    const syms = s.match(/[αβγδεηθλμνξπρστφψω∑Σ≠≤≥×=]/g) || []
+    for (const sym of syms) ids.add(sym)
+    return ids
+  }
+  const claimMath = getMathIds(normClaim)
+  const chunkMath = getMathIds(normChunk)
+  let mathHits = 0
+  for (const tok of claimMath) {
+    if (chunkMath.has(tok)) mathHits += 1
+  }
+  score += (isDisplayMath ? 2.5 : 0.75) * mathHits
+
+  if (isDisplayMath) {
+    const symCount = (fullText.match(/[αβγδεηθλμνξπρστφψω∑Σ≠≤≥×=]/g) || []).length
+    const hasEq = fullText.includes('=') && (symCount >= 2 || chunkEqTags.size > 0 || chunkLower.includes('dt'))
+    if (hasEq) score += 4.0
+    else if (/^\s*(?:remark|after a brief|where\s+[αβγτξ])/.test(chunkLower)) score -= 3.0
+  }
+
+  // 5. Explicit section alignment (e.g. "abstract" in claim -> section === "Abstract")
+  const secLower = (cand.section || '').trim().toLowerCase()
+  if (secLower === 'abstract' && claimLower.includes('abstract')) score += 3.0
+  else if (secLower === 'conclusion' && claimLower.includes('conclusion')) score += 2.0
+
+  // 6. Penalize Figure/Table captions when claim doesn't reference a figure or table
+  if (
+    /^(?:(?:relu\s+)*|(?:\d+\s+)*)(?:figure|fig\.|table)\s*\d+[\s.:]/i.test(fullText.trim()) &&
+    !/\b(?:fig(?:ure|\.)?|table)\b/.test(claimLower)
+  ) {
+    score -= 3.0
+  }
+
+  return score
+}
+
 function renderCitationsAndMath(
   textSlice,
   citations = [],
@@ -384,7 +549,7 @@ function renderCitationsAndMath(
   if (!textSlice) return null
 
   const CITATION_REGEX =
-    /\[((?:[a-zA-Z0-9_-]+,\s*(?:Pages?|p\.?)\s*\d+(?:\s*[-–,]\s*(?:Pages?|p\.?)?\s*\d+)*\s*;?)+)\]|(?:\b(paper_[a-zA-Z0-9_-]+|[a-zA-Z0-9]+_[a-zA-Z0-9_-]+)\s*·\s*p\.?\s*(\d+))/gi
+    /\[((?:[a-zA-Z0-9_-]+,\s*(?:Pages?|p\.?)\s*\d+(?:\s*[-–,]\s*(?:Pages?|p\.?)?\s*\d+)*\s*[;,]?\s*)+)\]|(?:\b(paper_[a-zA-Z0-9_-]+|[a-zA-Z0-9]+_[a-zA-Z0-9_-]+)\s*·\s*p\.?\s*(\d+))/gi
 
   const parts = []
   let lastIndex = 0
@@ -409,18 +574,11 @@ function renderCitationsAndMath(
       return samePageMatches[0]
     }
     if (samePageMatches.length > 1) {
-      // Pick the paragraph chunk on this exact page whose snippet overlaps most with the surrounding sentence
-      const ctxWords = new Set(
-        (contextBefore.toLowerCase().match(/[a-z0-9]{3,}/g) || [])
-      )
+      // Pick the exact chunk on this page whose full text (and math symbols) best matches the citing claim
       let best = samePageMatches[0]
-      let bestScore = -1
+      let bestScore = -Infinity
       for (const cand of samePageMatches) {
-        const snipWords = (cand.snippet || '').toLowerCase().match(/[a-z0-9]{3,}/g) || []
-        let score = 0
-        for (const w of snipWords) {
-          if (ctxWords.has(w)) score += 1
-        }
+        const score = scoreClaimAgainstCandidate(contextBefore, cand)
         if (score > bestScore) {
           bestScore = score
           best = cand
@@ -453,11 +611,12 @@ function renderCitationsAndMath(
       )
     }
 
-    const localContext = textSlice.slice(Math.max(0, match.index - 220), match.index)
+    const localContext = extractFocusedClaimContext(textSlice, match.index)
 
     if (match[1]) {
-      // Bracketed group: [paper_a, Page 1; paper_b, Page 2]
-      const items = match[1]
+      // Bracketed group: [paper_a, Page 1; paper_b, Page 2] (or comma-separated [paper_a, Page 1, paper_b, Page 2])
+      const normalizedGroup = match[1].replace(/\s*,\s*(?=paper_[a-zA-Z0-9_-]+\s*,)/gi, '; ')
+      const items = normalizedGroup
         .split(';')
         .map((s) => s.trim())
         .filter(Boolean)

@@ -8,13 +8,14 @@
  */
 
 export const CITATION_GROUP_SOURCE =
-  '\\[((?:\\s*[a-zA-Z0-9_-]+,\\s*(?:Pages?|p\\.?)\\s*\\d+(?:\\s*[-–,]\\s*(?:Pages?|p\\.?)?\\s*\\d+)*\\s*;?)+)\\]'
+  '\\[((?:\\s*[a-zA-Z0-9_-]+,\\s*(?:Pages?|p\\.?)\\s*\\d+(?:\\s*[-–,]\\s*(?:Pages?|p\\.?)?\\s*\\d+)*\\s*[;,]?)+)\\]'
 
 /**
  * Parse the inside of a citation group into [{ paperId, pages: [..] }].
  */
 export function parseCitationGroup(inner) {
-  return inner
+  const normalized = inner.replace(/\s*,\s*(?=paper_[a-zA-Z0-9_-]+\s*,)/gi, '; ')
+  return normalized
     .split(';')
     .map((part) => part.trim())
     .filter(Boolean)

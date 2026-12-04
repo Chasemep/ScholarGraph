@@ -736,6 +736,129 @@ def extract_bibliographic_metadata(
     )
 
 
+_PROSE_FUNCTION_WORDS = {
+    "the", "is", "are", "was", "were", "we", "our", "this", "that", "these", "those",
+    "for", "with", "from", "by", "in", "of", "to", "an", "as", "can", "have", "has",
+    "been", "be", "which", "not", "but", "here", "show", "shows", "present", "propose",
+    "introduce", "demonstrate", "study", "find", "describe", "consider", "prove",
+    "where", "when", "that", "into", "between", "such", "also", "more", "than", "their",
+}
+
+_PAGE1_BANNER_PHRASES = (
+    "provided proper attribution",
+    "grants permission to reproduce",
+    "reproduce the tables and figures",
+    "journalistic or scholarly works",
+    "all rights reserved",
+    "the astrophysical journal letters",
+    "published by the american astronomical",
+    "creative commons attribution",
+    "contents lists available",
+    "sciencedirect",
+    "astronomy & astrophysics manuscript no.",
+    "physical review letters",
+    "selected for a viewpoint",
+    "see the end matter for the full list",
+    "a r t i c l e i n f o",
+    "journal homepage",
+    "communicated by:",
+)
+
+_AFFILIATION_TERMS = (
+    "university", "institute", "institut", "department", "departement", "laboratory",
+    "labs", "collaboration", "observatory", "college of", "school of", "center for",
+    "centre for", "google brain", "google research", "microsoft", "bell labs",
+    "received:", "accepted:", "published online", "(received", "dated:",
+)
+
+_MATH_EXPR_RE = re.compile(r"(=|\bdt\b|∑|Σ|α|β|τ|ξ|σ|ψ|≤|≥|\(\d{1,2}\))")
+
+
+def _count_genuine_prose_sentences(text: str) -> int:
+    """Count genuine punctuated prose sentences, excluding period-less titles and author initials."""
+    if not text:
+        return 0
+    # Strip dotted initials/abbreviations (e.g. "B. P. Abbott", "et al.", "J. Math.")
+    normalized = re.sub(r"\b(?:[A-Z]\.|et\s+al\.|No\.|Vol\.|Fig\.|Eq\.|Dr\.|Prof\.|St\.)", "", text)
+    # Require explicit sentence-ending punctuation [.!?]
+    matches = re.findall(r"[^.!?]{25,}[.!?](?=\s|$)", normalized)
+    count = 0
+    for seg in matches:
+        tokens = re.findall(r"[A-Za-z]+", seg)
+        if len(tokens) < 8:
+            continue
+        lower_tokens = [t for t in tokens if t.islower()]
+        func_hits = sum(1 for t in lower_tokens if t in _PROSE_FUNCTION_WORDS)
+        # Genuine prose has a healthy proportion of lowercase words and function words
+        if func_hits >= 2 and (len(lower_tokens) / max(1, len(tokens))) >= 0.45:
+            count += 1
+    return count
+
+
+def _is_header_block_so_far(
+    block_words: List[Dict[str, Any]],
+    page_h: float,
+    paper_title: str,
+) -> bool:
+    """Return True only if accumulated Page-1 words look like a Title/Author/Affiliation header (not Abstract line 1)."""
+    if not block_words:
+        return False
+    min_y_ratio = min(float(w["top"]) for w in block_words) / max(1.0, page_h)
+    if min_y_ratio >= 0.28:
+        return False
+    raw = " ".join(str(w["text"]) for w in block_words)
+    tl = raw.lower()
+    if any(b in tl for b in _PAGE1_BANNER_PHRASES):
+        return True
+    if "@" in tl or any(term in tl for term in _AFFILIATION_TERMS):
+        return True
+    base_title = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", paper_title or "").strip().lower()
+    if base_title and len(base_title) >= 12 and base_title[:20] in tl:
+        return True
+    if re.search(r"[∗†‡]|et\s+al\.|\b\d{1,3},\s*\d{1,3}\b", raw):
+        return True
+    alpha = re.findall(r"[A-Za-z]+", raw)
+    if alpha and (sum(1 for t in alpha if t[0].isupper()) / len(alpha)) >= 0.45:
+        return True
+    return False
+
+
+def _line_starts_abstract_prose(line_raw: str, paper_title: str) -> bool:
+    """Detect the first line of genuine Abstract prose on Page 1 so merged title/author lines split cleanly."""
+    if not line_raw:
+        return False
+    stripped = line_raw.strip()
+    tl = stripped.lower()
+    if any(b in tl for b in _PAGE1_BANNER_PHRASES):
+        return False
+    if re.match(r"^(?:abstract|summary)\b[:.\s—\-]*", tl):
+        return True
+    # Reject obvious metadata/author/date lines
+    if "@" in tl or any(
+        term in tl
+        for term in ("received:", "accepted:", "published online", "(received", "dated:", "collaboration)", "google brain", "bell labs")
+    ):
+        return False
+    if re.search(r"[∗†‡]|et\s+al\.|\b\d{1,3},\s*\d{1,3}\b", stripped):
+        return False
+    # Reject lines that start directly with an affiliation/institution header (e.g. "1Centre for...", "Department of...")
+    if re.match(r"^(?:\d+\s*)?(?:department|departement|institute|institut|university|college|school|center|centre|laboratory)\b", tl):
+        return False
+
+    # Do not mistake the title itself (even if multi-line) for abstract prose
+    base_title = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", paper_title or "").strip().lower()
+    if base_title and len(stripped) >= 12 and stripped[:24].lower() in base_title:
+        return False
+
+    words = re.findall(r"[A-Za-z]+", stripped)
+    if len(words) < 6:
+        return False
+    lower_words = [w for w in words if w.islower()]
+    func_hits = sum(1 for w in lower_words if w in _PROSE_FUNCTION_WORDS)
+    # Must look like running lowercase prose, not Title Case or ALL CAPS
+    return func_hits >= 2 and (len(lower_words) / len(words)) >= 0.42
+
+
 def _is_page1_title_or_boilerplate_block(
     cleaned_text: str,
     block_words: List[Dict[str, Any]],
@@ -746,33 +869,49 @@ def _is_page1_title_or_boilerplate_block(
     if not cleaned_text or not block_words:
         return False
     tl = cleaned_text.lower()
-    # Copyright / attribution / journal banner lines at the very top of Page 1
-    if any(
-        b in tl
-        for b in (
-            "provided proper attribution",
-            "grants permission to reproduce",
-            "all rights reserved",
-            "the astrophysical journal letters",
-            "published by the american astronomical",
-            "creative commons attribution",
+    words = cleaned_text.split()
+    n_words = len(words)
+    genuine_sents = _count_genuine_prose_sentences(cleaned_text)
+
+    # 1. Journal banners / copyright / attribution / permission notices
+    if any(b in tl for b in _PAGE1_BANNER_PHRASES) and (n_words < 65 or genuine_sents == 0):
+        return True
+
+    # 2. Page-1 author-contribution footnotes (e.g. "*Equal contribution. Listing order is random...")
+    if (
+        ("equal contribution" in tl or "equal technical contribution" in tl)
+        and (
+            "listing order" in tl
+            or "work performed while" in tl
+            or "corresponding author" in tl
+            or tl.lstrip().startswith(("*", "∗", "†", "‡"))
         )
-    ) and len(cleaned_text.split()) < 45:
+        and n_words < 180
+    ):
         return True
 
-    # Emails / author-affiliation blocks (contain multiple '@' or mostly proper names/affiliations without prose sentences)
-    if tl.count("@") >= 2 and len(cleaned_text.split()) < 75:
+    # 3. Emails / affiliation blocks without genuine prose sentences
+    if tl.count("@") >= 1 and genuine_sents == 0 and n_words < 120:
         return True
 
-    # Title + author block near top of Page 1 without normal multi-sentence body prose
-    min_y_ratio = min(float(w["top"]) for w in block_words) / max(1.0, page_h)
-    if min_y_ratio < 0.32 and len(cleaned_text.split()) < 65:
-        base_title = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", paper_title or "").strip().lower()
-        # Check if the block starts with the paper title and has fewer than 2 normal prose sentences
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned_text) if len(s.split()) >= 10]
-        if base_title and len(base_title) >= 12 and base_title[:25] in tl and len(sentences) == 0:
+    # 4. Pure Table of Contents blocks on Page 1 (e.g. "CONTENTS I. Device design 2 II. Fabrication 2")
+    if re.search(r"\bcontents\b", tl) and len(re.findall(r"\b[IVX]+\.\s+[A-Z]", cleaned_text)) >= 2 and genuine_sents == 0:
+        return True
+
+    # 5. Pure Title / Author / Collaboration / Affiliation blocks with 0 genuine prose sentences
+    has_math = len(_MATH_EXPR_RE.findall(cleaned_text)) >= 3
+    if genuine_sents == 0 and not has_math:
+        min_y_ratio = min(float(w["top"]) for w in block_words) / max(1.0, page_h)
+        # Anything in the top 42% of Page 1 with zero genuine prose sentences is title/authors/banner
+        if min_y_ratio < 0.42:
             return True
-        if "@" in tl and len(sentences) == 0:
+        # Anywhere on Page 1: massive author/collaboration/affiliation lists (e.g. Planck, LSST)
+        alpha_tokens = re.findall(r"[A-Za-z]+", cleaned_text)
+        cap_ratio = (
+            sum(1 for t in alpha_tokens if t[0].isupper()) / max(1, len(alpha_tokens))
+        )
+        affil_hits = sum(1 for term in _AFFILIATION_TERMS if term in tl)
+        if cap_ratio >= 0.55 or affil_hits >= 2:
             return True
 
     return False
@@ -837,6 +976,7 @@ class HierarchicalPDFParser:
 
             current_block_words: List[Dict[str, Any]] = []
             current_word_count = 0
+            block_has_prose_start = False
             prev_line_bottom: Optional[float] = None
             prev_line_x0: Optional[float] = None
             prev_region: Optional[str] = None
@@ -915,6 +1055,7 @@ class HierarchicalPDFParser:
                     _flush_chunk(current_block_words, current_section)
                     current_block_words = []
                     current_word_count = 0
+                    block_has_prose_start = False
                     current_section = detected_section
                     prev_line_bottom = line_bottom
                     prev_line_x0 = line_x0
@@ -925,9 +1066,23 @@ class HierarchicalPDFParser:
                 vertical_gap = (
                     (line_top - prev_line_bottom) if prev_line_bottom is not None else 0.0
                 )
+                # Split merged Page-1 Title/Author/Affiliation headers away from the first line of the Abstract
+                line_is_abstract_prose = (
+                    page_num == 1
+                    and current_section == "Abstract"
+                    and (line_top / max(1.0, page_h)) < 0.48
+                    and _line_starts_abstract_prose(line_raw, paper_meta.title)
+                )
+                header_to_abstract_break = (
+                    bool(current_block_words)
+                    and not block_has_prose_start
+                    and line_is_abstract_prose
+                    and _is_header_block_so_far(current_block_words, page_h, paper_meta.title)
+                )
                 # Unconditionally break on column/region switches, upward jumps, or large whitespace/figure gaps
                 hard_layout_break = (
                     region_changed
+                    or header_to_abstract_break
                     or vertical_gap < -15.0
                     or vertical_gap > 20.0
                 )
@@ -949,7 +1104,10 @@ class HierarchicalPDFParser:
                     _flush_chunk(current_block_words, current_section)
                     current_block_words = list(line)
                     current_word_count = len(line)
+                    block_has_prose_start = line_is_abstract_prose
                 else:
+                    if not current_block_words:
+                        block_has_prose_start = line_is_abstract_prose
                     current_block_words.extend(line)
                     current_word_count += len(line)
 

@@ -421,3 +421,157 @@ def test_fuzzy_paper_detection_summary_and_loose_relation_helpers():
     assert len(summary_ev) >= 1
     fups = generate_followup_suggestions("How does FlashAttention work?", ["paper_dao2022"], limit=3)
     assert len(fups) >= 1
+
+
+def test_page1_header_filtering_and_exact_citation_chunk_binding():
+    """Verify Page-1 title/author filtering and full-text + math-aware claim-to-chunk citation selection."""
+    from backend.models.rag import CitationToken
+    from backend.parsers.pdf_parser import (
+        _count_genuine_prose_sentences,
+        _is_header_block_so_far,
+        _is_page1_title_or_boilerplate_block,
+        _line_starts_abstract_prose,
+    )
+    from backend.rag.generator import (
+        _extract_focused_claim_context,
+        _normalize_math_for_matching,
+        _score_claim_against_chunk,
+        _select_referenced_citations,
+    )
+
+    # 1. Page-1 title / author / footnote filtering
+    assert _count_genuine_prose_sentences("AN IMAGE IS WORTH 16X16 WORDS: TRANSFORMERS FOR IMAGE RECOGNITION AT SCALE") == 0
+    assert _count_genuine_prose_sentences("Tom B. Brown* Benjamin Mann* Nick Ryder* Melanie Subbiah*") == 0
+    assert _count_genuine_prose_sentences(
+        "We introduce a new language representation model called BERT, which stands for Bidirectional Encoder Representations from Transformers."
+    ) == 1
+
+    assert _is_page1_title_or_boilerplate_block(
+        "AN IMAGE IS WORTH 16X16 WORDS: TRANSFORMERS FOR IMAGE RECOGNITION AT SCALE",
+        [{"top": 80.0}],
+        792.0,
+        "AN IMAGE IS WORTH 16X16 WORDS: TRANSFORMERS FOR IMAGE RECOGNITION AT SCALE",
+    ) is True
+    assert _is_page1_title_or_boilerplate_block(
+        "∗Equal contribution. Listing order is random. Jakob proposed replacing RNNs with self-attention. Work performed while at Google Brain.",
+        [{"top": 600.0}],
+        792.0,
+        "Attention Is All You Need",
+    ) is True
+    assert _is_page1_title_or_boilerplate_block(
+        "While the Transformer architecture has become the de-facto standard for natural language processing tasks, its applications to computer vision remain limited. We show that reliance on CNNs is not necessary.",
+        [{"top": 260.0}],
+        792.0,
+        "AN IMAGE IS WORTH 16X16 WORDS",
+    ) is False
+
+    # Header-to-Abstract split helpers
+    assert _is_header_block_so_far(
+        [{"text": "Observation", "top": 65.0}, {"text": "B. P. Abbott et al.*", "top": 95.0}],
+        792.0,
+        "Observation of Gravitational Waves from a Binary Black Hole Merger",
+    ) is True
+    assert _line_starts_abstract_prose(
+        "On September 14, 2015 at 09:50:45 UTC the two detectors of the Laser Interferometer Gravitational-Wave Observatory simultaneously observed a signal.",
+        "Observation of Gravitational Waves from a Binary Black Hole Merger",
+    ) is True
+    assert _line_starts_abstract_prose(
+        "1Centre for Quantum Photonics, H. H. Wills Physics Laboratory",
+        "A variational eigenvalue solver on a quantum processor",
+    ) is False
+
+    # 2. Full-text prose matching (fact after char 260!) & pruning unreferenced same-page chunks
+    abs_full = (
+        "We introduce a new language representation model called BERT. " * 6
+        + "BERT obtains new state-of-the-art results on eleven NLP tasks, including pushing the GLUE score to 80.5% (7.7% point absolute improvement)."
+    )
+    intro_full = (
+        "In this paper, we improve the fine-tuning based approaches by proposing BERT: Bidirectional Encoder Representations from Transformers."
+    )
+    cit_abs = CitationToken(
+        paper_id="paper_bert",
+        paper_title="BERT",
+        page=1,
+        bbox=BoundingBox(page=1, x=0.14, y=0.29, width=0.31, height=0.35),
+        chunk_id="paper_bert_c0",
+        section="Abstract",
+        snippet=abs_full[:260] + "...",
+        match_text=abs_full,
+        relevance_score=0.92,
+    )
+    cit_intro = CitationToken(
+        paper_id="paper_bert",
+        paper_title="BERT",
+        page=1,
+        bbox=BoundingBox(page=1, x=0.51, y=0.75, width=0.36, height=0.15),
+        chunk_id="paper_bert_c1",
+        section="Introduction",
+        snippet=intro_full,
+        match_text=intro_full,
+        relevance_score=0.88,
+    )
+    ans_prose = "From its abstract, BERT pushes the GLUE score to 80.5%, a 7.7% point absolute improvement [paper_bert, Page 1]."
+    selected_prose = _select_referenced_citations(ans_prose, [cit_intro, cit_abs])
+    assert len(selected_prose) == 1
+    assert selected_prose[0].chunk_id == "paper_bert_c0"
+
+    # 3. Math / LaTeX equation citation selection (Equation (1) vs prose paragraph on same page)
+    assert "dxi" in _normalize_math_for_matching(r"$$\frac{dx_i}{dt} = v_i, \quad \frac{dv_i}{dt} = \alpha \sum_{j \neq i} a_{ij}(v_j - v_i)$$")
+    cit_eq = CitationToken(
+        paper_id="paper_cs",
+        paper_title="Cucker-Smale with Delay",
+        page=2,
+        bbox=BoundingBox(page=2, x=0.1, y=0.46, width=0.8, height=0.09),
+        chunk_id="paper_cs_eq1",
+        section="Introduction",
+        snippet="dxi dvi N = vi, = α aij (x)(vj − vi), (1) dt dt j=i",
+        match_text="dxi dvi N = vi, = α aij (x)(vj − vi), (1) dt dt j=i",
+        relevance_score=0.90,
+    )
+    cit_prose = CitationToken(
+        paper_id="paper_cs",
+        paper_title="Cucker-Smale with Delay",
+        page=2,
+        bbox=BoundingBox(page=2, x=0.1, y=0.28, width=0.8, height=0.05),
+        chunk_id="paper_cs_intro",
+        section="Introduction",
+        snippet="After a brief introduction into the Cucker-Smale model, we justify the introduction of time delay.",
+        match_text="After a brief introduction into the Cucker-Smale model, we justify the introduction of time delay.",
+        relevance_score=0.91,
+    )
+    ans_eq = "### Cucker-Smale Model with Delay\n$$\n\\frac{dv_i}{dt} = \\alpha \\sum_{j \\neq i} a_{ij}(v_j - v_i)\n$$ (1) [paper_cs, Page 2]"
+    focused = _extract_focused_claim_context(ans_eq, ans_eq.index("[paper_cs"))
+    assert "$$" in focused
+    assert _score_claim_against_chunk(focused, cit_eq.match_text) > _score_claim_against_chunk(focused, cit_prose.match_text)
+    selected_eq = _select_referenced_citations(ans_eq, [cit_prose, cit_eq])
+    assert len(selected_eq) == 1
+    assert selected_eq[0].chunk_id == "paper_cs_eq1"
+
+    # 4. Comma-separated multi-paper bracket normalization & stripping citations from pure Title lines
+    from backend.api.query_routes import _detect_mentioned_papers
+    from backend.models.paper import PaperMetadata
+    from backend.rag.generator import _normalize_multi_paper_citations, _strip_title_line_citations
+
+    norm = _normalize_multi_paper_citations(
+        "All models examine flocking [paper_a, Page 1, paper_b, Page 2]."
+    )
+    assert norm == "All models examine flocking [paper_a, Page 1] [paper_b, Page 2]."
+
+    stripped = _strip_title_line_citations(
+        "### Paper 1: Liu (2014) [paper_a, Page 1]\n"
+        "- **Title:** Flocking of the Cucker-Smale model [paper_a, Page 1]\n"
+        "- **Approach:** Uses a Lyapunov functional [paper_a, Page 1]"
+    )
+    assert "[paper_a, Page 1]" not in stripped.splitlines()[0]
+    assert "[paper_a, Page 1]" not in stripped.splitlines()[1]
+    assert "[paper_a, Page 1]" in stripped.splitlines()[2]
+
+    cs_paper = PaperMetadata(
+        id="paper_cs_orig",
+        title="On the mathematics of emergence (Cucker & Smale, 2006)",
+        authors=["Felipe Cucker", "Steve Smale"],
+        year=2006,
+        filepath="cs.pdf",
+        total_pages=31,
+    )
+    assert "paper_cs_orig" in _detect_mentioned_papers("compere the 3 cucker-smale models", [cs_paper])

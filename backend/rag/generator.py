@@ -63,7 +63,7 @@ def build_citation_tokens(ranked_candidates: List[Dict[str, Any]]) -> List[Citat
     for cand in ranked_candidates:
         chunk: TextChunk = cand["chunk"]
         score = float(cand.get("relevance_score", 0.0))
-        snippet = chunk.text[:240].strip() + ("..." if len(chunk.text) > 240 else "")
+        snippet = chunk.text[:260].strip() + ("..." if len(chunk.text) > 260 else "")
         citations.append(
             CitationToken(
                 paper_id=chunk.paper_id,
@@ -73,10 +73,223 @@ def build_citation_tokens(ranked_candidates: List[Dict[str, Any]]) -> List[Citat
                 chunk_id=chunk.id,
                 section=chunk.section,
                 snippet=snippet,
+                match_text=chunk.text[:1600],
                 relevance_score=round(max(0.0, min(1.0, score)), 4),
             )
         )
     return citations
+
+
+_LATEX_SYMBOL_MAP = {
+    r"\alpha": " α ",
+    r"\beta": " β ",
+    r"\gamma": " γ ",
+    r"\delta": " δ ",
+    r"\epsilon": " ε ",
+    r"\varepsilon": " ε ",
+    r"\eta": " η ",
+    r"\theta": " θ ",
+    r"\lambda": " λ ",
+    r"\mu": " μ ",
+    r"\nu": " ν ",
+    r"\xi": " ξ ",
+    r"\pi": " π ",
+    r"\rho": " ρ ",
+    r"\sigma": " σ ",
+    r"\tau": " τ ",
+    r"\phi": " φ ",
+    r"\psi": " ψ ",
+    r"\omega": " ω ",
+    r"\sum": " ∑ ",
+    r"\neq": " ≠ ",
+    r"\leq": " ≤ ",
+    r"\geq": " ≥ ",
+    r"\times": " × ",
+    r"\cdot": " · ",
+}
+
+_MATH_GREEK_AND_OP_RE = re.compile(r"[αβγδεηθλμνξπρστφψω∑Σ≠≤≥×=]")
+_CAPTION_START_RE = re.compile(
+    r"^(?:(?:relu\s+)*|(?:\d+\s+)*)(?:figure|fig\.|table)\s*\d+[\s.:]",
+    re.IGNORECASE,
+)
+
+
+def _normalize_math_for_matching(text: str) -> str:
+    """Normalize LaTeX and PDF-extracted math into comparable tokens (e.g. \\frac{dx_i}{dt} -> dxi dt)."""
+    if not text:
+        return ""
+    s = text
+    for cmd, sym in _LATEX_SYMBOL_MAP.items():
+        s = s.replace(cmd, sym)
+    # Remove formatting commands while preserving math identifiers
+    s = re.sub(
+        r"\\(?:frac|left|right|quad|qquad|text|mathrm|mathbf|bar|tilde|hat|vec|dot|overline|underline|big|Big|langle|rangle)\b",
+        " ",
+        s,
+    )
+    # Collapse subscripted variables like x_i, v_{j}, a_{ij}, dx_i, dv_i, W_{ij}, D_{ii} -> xi, vj, aij, dxi, dvi
+    s = re.sub(r"([A-Za-z]{1,2})_\{?([A-Za-z0-9]{1,3})\}?", r"\1\2", s)
+    s = re.sub(r"[{}^\\$]", " ", s)
+    return s
+
+
+def _extract_math_identifiers(norm_text: str) -> set[str]:
+    """Extract short algebraic identifiers (dxi, dvi, dt, vi, vj, aij, dij, xi, wij, etc.) and Greek/math symbols."""
+    ids = set(re.findall(r"\b(?:d[a-z]{1,2}|[a-z][ijkn0-9]{1,2}|[a-z]{1,2}ij)\b", norm_text.lower()))
+    syms = set(_MATH_GREEK_AND_OP_RE.findall(norm_text))
+    return ids | syms
+
+
+def _extract_focused_claim_context(full_text: str, bracket_start: int) -> str:
+    """Extract the focused sentence or display-math block immediately preceding an inline citation."""
+    window = full_text[max(0, bracket_start - 360) : bracket_start].rstrip()
+    if not window:
+        return ""
+    # If the citation immediately follows a $$...$$ display math block, return that exact equation block
+    if window.endswith("$$") or re.search(r"\$\$\s*\(\d+\)\s*$", window):
+        m_disp = re.search(r"\$\$[\s\S]+?\$\$(?:\s*\(\d+\))?\s*$", window)
+        if m_disp:
+            return m_disp.group(0)
+    # Otherwise trim after the previous citation bracket ']' if enough context remains for this claim
+    last_close = window.rfind("]")
+    if last_close >= 0 and len(window) - last_close > 28:
+        window = window[last_close + 1 :].lstrip(" .,:;-")
+    # Keep the current line / paragraph if non-trivial
+    lines = [ln.strip() for ln in window.splitlines() if ln.strip()]
+    if lines and len(lines[-1]) >= 28:
+        return lines[-1]
+    return window[-260:]
+
+
+def _score_claim_against_chunk(claim_context: str, chunk_text: str, section: str = "") -> float:
+    """Score how strongly a specific citing sentence/equation matches a candidate chunk's full text."""
+    if not claim_context or not chunk_text:
+        return 0.0
+
+    claim_lower = claim_context.lower()
+    chunk_lower = chunk_text.lower()
+
+    is_display_math = "$$" in claim_context or (
+        bool(re.search(r"\\(?:frac|sum|alpha|beta|tau|xi|sigma|langle|bar|tilde)", claim_context))
+        and len(re.findall(r"\b[a-z]{4,}\b", re.sub(r"\\[a-z]+", "", claim_lower))) <= 6
+    )
+
+    # 1. Prose token overlap (stopword-filtered via tokenize_scientific_text) on FULL chunk text
+    claim_tokens = set(tokenize_scientific_text(claim_context))
+    chunk_tokens = set(tokenize_scientific_text(chunk_text))
+    shared_prose = claim_tokens & chunk_tokens
+    prose_score = sum(1.5 if len(t) >= 6 else 1.0 for t in shared_prose)
+
+    # 2. Exact numeric / percentage / benchmark value matches (e.g. 80.5, 7.7, 28.4, 175)
+    claim_nums = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", claim_lower))
+    chunk_nums = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", chunk_lower))
+    # Ignore trivial single digits like "1", "2" unless part of equation tag check below
+    sig_claim_nums = {n for n in claim_nums if len(n.rstrip("%")) >= 2 or "." in n or "%" in n}
+    sig_chunk_nums = {n for n in chunk_nums if len(n.rstrip("%")) >= 2 or "." in n or "%" in n}
+    num_score = 2.5 * len(sig_claim_nums & sig_chunk_nums)
+
+    # 3. Equation-tag matching: "(1)", "(2)", "(3)", "(4)"
+    claim_eq_tags = set(re.findall(r"\((\d{1,2})\)", claim_context))
+    chunk_eq_tags = set(re.findall(r"\((\d{1,2})\)", chunk_text))
+    eq_tag_score = 0.0
+    if claim_eq_tags:
+        if claim_eq_tags & chunk_eq_tags:
+            eq_tag_score += 5.0 * len(claim_eq_tags & chunk_eq_tags)
+        elif chunk_eq_tags:
+            eq_tag_score -= 2.0
+
+    # 4. Math / LaTeX-to-PDF symbol and algebraic identifier matching
+    norm_claim = _normalize_math_for_matching(claim_context)
+    norm_chunk = _normalize_math_for_matching(chunk_text)
+    claim_math_ids = _extract_math_identifiers(norm_claim)
+    chunk_math_ids = _extract_math_identifiers(norm_chunk)
+    math_overlap = claim_math_ids & chunk_math_ids
+    math_weight = 2.5 if is_display_math else 0.75
+    math_score = math_weight * len(math_overlap)
+
+    if is_display_math:
+        # Strongly reward chunks that actually contain an equation over surrounding prose/remarks
+        has_eq_in_chunk = (
+            "=" in chunk_text
+            and (len(_MATH_GREEK_AND_OP_RE.findall(chunk_text)) >= 2 or bool(chunk_eq_tags) or "dt" in chunk_lower)
+        )
+        if has_eq_in_chunk:
+            math_score += 4.0
+        elif re.match(r"^\s*(?:remark|after a brief|where\s+[αβγτξ])", chunk_lower):
+            math_score -= 3.0
+
+    # 5. Explicit section alignment (e.g. "from its abstract" -> section == "Abstract")
+    sec_bonus = 0.0
+    sec_lower = (section or "").strip().lower()
+    if sec_lower == "abstract" and "abstract" in claim_lower:
+        sec_bonus += 3.0
+    elif sec_lower == "conclusion" and "conclusion" in claim_lower:
+        sec_bonus += 2.0
+
+    # 6. Penalize Figure/Table captions when the claim does NOT ask about a figure or table
+    caption_penalty = 0.0
+    if _CAPTION_START_RE.match(chunk_text.strip()) and not re.search(r"\b(?:fig(?:ure|\.)?|table)\b", claim_lower):
+        caption_penalty = -3.0
+
+    return prose_score + num_score + eq_tag_score + math_score + sec_bonus + caption_penalty
+
+
+def _select_referenced_citations(
+    text: str,
+    all_citations: List[CitationToken],
+) -> List[CitationToken]:
+    """Keep ONLY the exact chunk(s) on each cited (paper_id, page) that match an inline claim in the answer.
+
+    Prunes unreferenced same-page chunks (such as Figure captions, adjacent Intro paragraphs, or Remarks)
+    so Cited Sources stay crisp and inline citation clicks always land on the exact supporting passage.
+    """
+    if not text or not all_citations:
+        return []
+
+    by_paper_page: Dict[Tuple[str, int], List[CitationToken]] = {}
+    for c in all_citations:
+        by_paper_page.setdefault((c.paper_id, int(c.page)), []).append(c)
+
+    cit_by_id: Dict[str, CitationToken] = {c.chunk_id: c for c in all_citations}
+    hit_counts: Dict[str, int] = {}
+    first_order: List[str] = []
+
+    bracket_re = re.compile(r"\[([^\]]+)\]")
+    part_re = re.compile(r"^\s*(paper_[\w-]+)\s*,\s*(?:Pages?|p\.?)\s*([\d\s,\-–]+)\s*$", re.IGNORECASE)
+
+    for m in bracket_re.finditer(text):
+        claim_ctx = _extract_focused_claim_context(text, m.start())
+        for part in m.group(1).split(";"):
+            pm = part_re.match(part)
+            if not pm:
+                continue
+            pid = pm.group(1)
+            nums = [int(n) for n in re.findall(r"\d+", pm.group(2))]
+            if len(nums) == 2 and re.search(r"[-–]", pm.group(2)) and 0 <= nums[1] - nums[0] <= 10:
+                nums = list(range(nums[0], nums[1] + 1))
+            for pnum in nums:
+                cands = by_paper_page.get((pid, pnum), [])
+                if not cands:
+                    continue
+                if len(cands) == 1:
+                    winner = cands[0]
+                else:
+                    winner = max(
+                        cands,
+                        key=lambda c: _score_claim_against_chunk(
+                            claim_ctx,
+                            c.match_text or c.snippet,
+                            c.section,
+                        ),
+                    )
+                cid = winner.chunk_id
+                if cid not in hit_counts:
+                    first_order.append(cid)
+                    hit_counts[cid] = 0
+                hit_counts[cid] += 1
+
+    return [cit_by_id[cid] for cid in first_order if cid in cit_by_id]
 
 
 def extractive_fallback_synthesis(
@@ -179,6 +392,53 @@ def _repair_bare_page_citations(text: str, valid_paper_ids: set) -> str:
     return "\n".join(lines)
 
 
+def _normalize_multi_paper_citations(text: str) -> str:
+    """Split comma- or semicolon-combined multi-paper brackets like [paper_a, Page 1, paper_b, Page 2] into separate [paper_a, Page 1] [paper_b, Page 2] tokens."""
+    if not text or "[" not in text:
+        return text
+
+    def _split_bracket(match: "re.Match[str]") -> str:
+        inner = match.group(1)
+        if not re.search(r"paper_[\w-]+", inner, re.IGNORECASE):
+            return match.group(0)
+        # Convert comma separators before a second paper_id into semicolons, then emit separate brackets
+        normalized = re.sub(r"\s*,\s*(?=paper_[\w-]+\s*,)", "; ", inner, flags=re.IGNORECASE)
+        if ";" not in normalized:
+            return match.group(0)
+        parts = [p.strip() for p in normalized.split(";") if p.strip()]
+        if all(re.match(r"^paper_[\w-]+\s*,\s*(?:Pages?|p\.?)\s*[\d\s,\-–]+$", p, re.IGNORECASE) for p in parts):
+            return " ".join(f"[{p}]" for p in parts)
+        return f"[{normalized}]"
+
+    return re.sub(r"\[([^\]]+)\]", _split_bracket, text)
+
+
+def _strip_title_line_citations(text: str) -> str:
+    """Remove redundant inline [paper_id, Page X] badges from pure Title/Author label lines and headings.
+
+    Prevents a 'Title: ... [1, p.1]' bullet from highlighting the Abstract (which contains no title).
+    """
+    if not text or "[" not in text:
+        return text
+
+    cit_re = re.compile(
+        r"\s*\[(?:(?:paper_[\w-]+,\s*)?(?:Pages?|p\.?)\s*\d+(?:\s*[-–,]\s*(?:Pages?|p\.?)?\s*\d+)*\s*;?)+\]",
+        re.IGNORECASE,
+    )
+    title_or_heading_re = re.compile(
+        r"^\s*(?:#{1,4}\s+|(?:[-*•]|\d+\.)\s+\*{0,2}(?:Title|Paper\s+Title|Authors?)\*{0,2}\s*:|\*{0,2}(?:Title|Paper\s+Title|Authors?)\*{0,2}\s*:)",
+        re.IGNORECASE,
+    )
+    out_lines: List[str] = []
+    for line in text.split("\n"):
+        if title_or_heading_re.match(line) and cit_re.search(line):
+            cleaned = cit_re.sub("", line).rstrip()
+            out_lines.append(cleaned)
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
+
+
 def _verify_and_repair_inline_citations(
     text: str,
     citations: List[CitationToken],
@@ -217,11 +477,11 @@ def _verify_and_repair_inline_citations(
         # Also extract numeric/technical tokens (e.g. "110m", "340m", "768", "175")
         claim_nums = set(re.findall(r"\b\d+[a-zA-Z]?\b", claim_context.lower()))
 
-        # 1. Check already-retrieved citations for this paper first
+        # 1. Check already-retrieved citations for this paper first (using FULL match_text!)
         best_cit_score = 0.0
         best_cit_page: Optional[int] = None
         for c in citations_by_paper.get(pid, []):
-            c_text = f"{c.section} {c.snippet}"
+            c_text = f"{c.section} {c.match_text or c.snippet}"
             c_tokens = set(tokenize_scientific_text(c_text))
             c_nums = set(re.findall(r"\b\d+[a-zA-Z]?\b", c_text.lower()))
             score = len(claim_tokens & c_tokens) + 1.5 * len(claim_nums & c_nums)
@@ -246,7 +506,7 @@ def _verify_and_repair_inline_citations(
         if best_db_chunk is not None and best_db_score >= max(3.0, best_cit_score + 2.0):
             key = (best_db_chunk.paper_id, int(best_db_chunk.page_number), best_db_chunk.id)
             if key not in extra_citations_by_key and (best_db_chunk.paper_id, int(best_db_chunk.page_number)) not in valid_pairs:
-                snippet = best_db_chunk.text[:240].strip() + ("..." if len(best_db_chunk.text) > 240 else "")
+                snippet = best_db_chunk.text[:260].strip() + ("..." if len(best_db_chunk.text) > 260 else "")
                 extra_citations_by_key[key] = CitationToken(
                     paper_id=best_db_chunk.paper_id,
                     paper_title=best_db_chunk.paper_title or best_db_chunk.paper_id,
@@ -255,6 +515,7 @@ def _verify_and_repair_inline_citations(
                     chunk_id=best_db_chunk.id,
                     section=best_db_chunk.section,
                     snippet=snippet,
+                    match_text=best_db_chunk.text[:1600],
                     relevance_score=0.75,
                 )
             return int(best_db_chunk.page_number)
@@ -269,11 +530,8 @@ def _verify_and_repair_inline_citations(
 
     def _replace_bracket(match: "re.Match[str]") -> str:
         inner = match.group(1)
-        # Extract local surrounding sentence before this bracket as claim context
-        start_pos = match.start()
-        ctx_window = text[max(0, start_pos - 260) : start_pos]
-        # Keep only the current line / last sentence
-        ctx_window = ctx_window.split("\n")[-1]
+        # Extract focused local claim / equation before this bracket
+        ctx_window = _extract_focused_claim_context(text, match.start())
         parts = [p.strip() for p in inner.split(";") if p.strip()]
         rebuilt: List[str] = []
         changed = False
@@ -699,21 +957,12 @@ class GroundedGenerator:
                         # Strict grounded mode must never emit ungrounded markers
                         llm_text = re.sub(r"\{\{/?ungrounded\}\}", "", llm_text)
                     llm_text = _repair_bare_page_citations(llm_text, valid_paper_ids)
+                    llm_text = _normalize_multi_paper_citations(llm_text)
                     llm_text, all_verified_citations = _verify_and_repair_inline_citations(llm_text, citations)
                     llm_text = _move_citations_outside_math(llm_text)
-                    # Only list sources the answer actually cites (paper_id + page), not every passage sent
-                    cited_pairs = set()
-                    for m in re.finditer(r"\[([^\]]+)\]", llm_text):
-                        for part in m.group(1).split(";"):
-                            pm = re.match(r"\s*(paper_[\w-]+)\s*,\s*(?:Pages?|p\.?)\s*([\d\s,\-–]+)", part, re.I)
-                            if not pm:
-                                continue
-                            nums = [int(n) for n in re.findall(r"\d+", pm.group(2))]
-                            if len(nums) == 2 and re.search(r"[-–]", pm.group(2)):
-                                nums = list(range(nums[0], nums[1] + 1))
-                            for n in nums:
-                                cited_pairs.add((pm.group(1), n))
-                    used = [c for c in all_verified_citations if (c.paper_id, c.page) in cited_pairs]
+                    llm_text = _strip_title_line_citations(llm_text)
+                    # Select ONLY the exact supporting chunk(s) matched to each inline claim/equation
+                    used = _select_referenced_citations(llm_text, all_verified_citations)
                     final_cits = used if has_valid_citation else []
                     followups = generate_followup_suggestions(
                         query=query,

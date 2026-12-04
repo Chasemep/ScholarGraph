@@ -354,7 +354,7 @@ def delete_document(paper_id: str) -> dict:
 # ---------------------------------------------------------------------------
 
 COMPARATIVE_QUERY_REGEX = re.compile(
-    r"\b(?:differen\w*|differ|compar\w*|contrast\w*|versus|vs\.?|distinguish\w*|similarit\w*|"
+    r"\b(?:differen\w*|differ|compar\w*|comper\w*|contrast\w*|versus|vs\.?|distinguish\w*|similarit\w*|"
     r"relat\w* to each other|each (?:paper|model|approach|method|version|variant|one)|"
     r"every (?:paper|model|version|variant)|versions?|variants?|all (?:three|two|four|\d+)|"
     r"the (?:two|three|four|five|\d+)\b|"
@@ -459,14 +459,32 @@ def _is_followup_query(query: str, history: list) -> bool:
 
 def _is_boilerplate_chunk(chunk: TextChunk) -> bool:
     """Journal headers, copyright lines, TOC/acknowledgement/title-only blocks carry no scientific content."""
+    from backend.parsers.pdf_parser import _count_genuine_prose_sentences
+
     text = chunk.text or ""
+    tl = text.lower()
     words = text.split()
     if BOILERPLATE_REGEX.search(text) and len(words) < 95:
         return True
     # Chapter-list Table of Contents blocks (e.g. "Chapter 1: ... Chapter 2: ...")
     if len(re.findall(r"\bchapter\s+\d+\s*:", text, flags=re.IGNORECASE)) >= 2 and len(words) < 80:
         return True
-    # Title / author block: short, mostly capitalised words, no sentence punctuation
+    # Page-1 author-contribution footnotes ("*Equal contribution. Listing order is random...")
+    if (
+        chunk.page_number == 1
+        and ("equal contribution" in tl or "equal technical contribution" in tl)
+        and ("listing order" in tl or "work performed while" in tl or tl.lstrip().startswith(("*", "∗", "†", "‡")))
+    ):
+        return True
+    # Title / author / banner block on Page 1 with zero genuine prose sentences and no math equations
+    if (
+        chunk.page_number == 1
+        and chunk.bbox.y < 0.42
+        and _count_genuine_prose_sentences(text) == 0
+        and len(MATH_SIGNAL_REGEX.findall(text)) < 3
+    ):
+        return True
+    # Short title / author block anywhere: no sentence punctuation
     if len(words) < 25 and not re.search(r"[.;:]\s", text):
         return True
     return False
@@ -499,24 +517,48 @@ def _detect_mentioned_papers(
         t for t in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", q_lower)
         if len(t) >= 3 and t not in _QUERY_META_WORDS
     ]
-    if not raw_q_tokens:
+    # Also include hyphen-split sub-tokens (e.g. "cucker-smale" -> "cucker", "smale")
+    split_q_tokens = set(raw_q_tokens)
+    for tok in raw_q_tokens:
+        if "-" in tok:
+            for part in tok.split("-"):
+                if len(part) >= 3 and part not in _QUERY_META_WORDS:
+                    split_q_tokens.add(part)
+    if not split_q_tokens:
         return []
 
     scored: List[tuple[float, str]] = []
     for p in papers:
         if allowed is not None and p.id not in allowed:
             continue
-        clean_t = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", p.title or "").strip().lower()
+        raw_title = (p.title or "").strip().lower()
+        clean_t = re.sub(r"\s*\([^)]*\d{4}[^)]*\)\s*$", "", raw_title).strip()
         if not clean_t:
             continue
+
         # Direct multi-word title substring match (e.g. "your brain on porn", "holograms and vocaloids")
         prefix_clause = clean_t.split(":")[0].strip()
         if len(prefix_clause) >= 12 and prefix_clause in q_lower:
             scored.append((3.0, p.id))
             continue
 
+        # Author-pair / surname match (e.g. "cucker-smale" matches "On the mathematics of emergence (Cucker & Smale, 2006)")
+        author_surnames = set()
+        for a in (p.authors or []):
+            parts = [w for w in re.findall(r"[a-z]{3,}", a.lower()) if w not in {"unknown", "author", "collaboration"}]
+            if parts:
+                author_surnames.add(parts[-1])
+        paren_m = re.search(r"\(([^)]*\d{4}[^)]*)\)\s*$", raw_title)
+        if paren_m:
+            for w in re.findall(r"[a-z]{4,}", paren_m.group(1)):
+                author_surnames.add(w)
+        matched_authors = [s for s in author_surnames if s in split_q_tokens]
+        if len(matched_authors) >= 2:
+            scored.append((2.4 + 0.3 * len(matched_authors), p.id))
+            continue
+
         title_tokens = [
-            t for t in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", clean_t)
+            t for t in re.findall(r"[a-z0-9]+", clean_t)
             if len(t) >= 3 and t not in _QUERY_META_WORDS
         ]
         if not title_tokens:
@@ -524,17 +566,19 @@ def _detect_mentioned_papers(
 
         matched_title_tokens = 0
         for tt in title_tokens:
-            if tt in raw_q_tokens:
+            if tt in split_q_tokens:
                 matched_title_tokens += 1
             elif len(tt) >= 5 and any(
                 abs(len(qt) - len(tt)) <= 2 and difflib.SequenceMatcher(None, qt, tt).ratio() >= 0.80
-                for qt in raw_q_tokens
+                for qt in split_q_tokens
             ):
                 matched_title_tokens += 1
 
         ratio = matched_title_tokens / len(title_tokens)
-        if matched_title_tokens >= 3 or (matched_title_tokens >= 2 and ratio >= 0.40):
-            scored.append((ratio + 0.25 * matched_title_tokens, p.id))
+        if matched_title_tokens >= 3 or (matched_title_tokens >= 2 and ratio >= 0.40) or (
+            matched_title_tokens >= 1 and len(matched_authors) >= 1
+        ):
+            scored.append((ratio + 0.25 * matched_title_tokens + 0.4 * len(matched_authors), p.id))
 
     scored.sort(key=lambda x: x[0], reverse=True)
     return [pid for _, pid in scored[:4]]
@@ -807,17 +851,17 @@ def _select_relevant_papers(
     for pid in focus_paper_ids:
         if pid not in relevant:
             relevant.append(pid)
-    for pid in strong[:2]:
+    for pid in strong[:3]:
         if pid not in relevant:
             relevant.append(pid)
 
-    anchor = relevant[0] if relevant else None
-    anchor_group = group_lookup.get(anchor, (None, None)) if anchor else (None, None)
-    if anchor_group[0]:
-        key_idx = 1 if anchor_group[1] else 0
-        for pid, grp in group_lookup.items():
-            if grp[key_idx] == anchor_group[key_idx] and pid not in relevant:
-                relevant.append(pid)
+    for anchor in list(relevant[:2]):
+        anchor_group = group_lookup.get(anchor, (None, None))
+        if anchor_group[0]:
+            key_idx = 1 if anchor_group[1] else 0
+            for pid, grp in group_lookup.items():
+                if grp[key_idx] == anchor_group[key_idx] and pid not in relevant:
+                    relevant.append(pid)
     for pid in strong:
         if pid not in relevant and paper_strength[pid] >= settings.min_relevance_threshold + 0.15:
             relevant.append(pid)
