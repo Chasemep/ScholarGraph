@@ -86,7 +86,7 @@ def _get_e2e_pdf_files(tmp_path: Path) -> list[Path]:
         ("Sequence-to-Sequence Encoder Decoder Translation", "K. Linguist, L. Architect", "Recurrent encoder-decoder architectures map variable-length input sequences to target translations."),
         ("Contrastive Language-Image Pretraining Evaluation", "M. Multimodal, N. Evaluator", "Joint embedding spaces align natural language supervision with visual representations for zero-shot transfer."),
         ("Denoising Diffusion Probabilistic Image Synthesis", "O. Sampler, P. Physicist", "Iterative reverse Markov transitions recover structured data samples from isotropic Gaussian noise."),
-        ("Vision Transformer Patch Token Classification", "Q. Attention, R. Designer", "Splitting images into fixed-size patches enables pure self-attention backbones for image recognition."),
+        ("Graph Convolutional Node Classification Networks", "Q. Spectral, R. Designer", "Localized spectral graph convolutions aggregate neighborhood features for semi-supervised node classification."),
         ("Symmetric Encoder-Decoder Biomedical Segmentation", "S. Imaging, T. Clinician", "Contracting and expanding convolutional paths with skip features enable precise pixel-level segmentation."),
     ]
     paths: list[Path] = []
