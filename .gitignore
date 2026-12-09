@@ -236,3 +236,7 @@ data/chromadb/*
 !data/chromadb/.gitkeep
 data/sqlite/*
 !data/sqlite/.gitkeep
+
+# Third-party PDF binaries (fetched on-demand from arXiv or synthesized at runtime; never redistributed in git)
+data/papers/*.pdf
+tests/test_data/real_papers/*.pdf
