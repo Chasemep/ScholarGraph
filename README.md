@@ -72,8 +72,8 @@ ScholarGraph/
 │       │   └── synthesis/    # Query input, stream workspace, citation badges & math rendering
 │       ├── services/         # API client & backend endpoints
 │       └── utils/            # Citation parser & LaTeX math formatting
-└── tests/                    # 68 Automated Test Suites (87.4% Line Coverage)
-    ├── test_data/            # Bundled seed PDFs & real-paper test corpus
+└── tests/                    # 73 Automated Backend Tests (83.2% Coverage) + Playwright E2E
+    ├── test_data/            # Local test PDF staging dir (gitignored; E2E auto-synthesizes PDFs if empty)
     └── test_e2e_playwright_suite.py # Multi-paper browser test with video recording
 ```
 
@@ -156,7 +156,7 @@ The frontend client will be accessible at [http://localhost:5173](http://localho
 
 ScholarGraph enforces rigorous automated quality gates across unit, integration, API contract, and end-to-end browser workflows:
 
-- **68 Automated Backend Tests** with **87.4% line coverage** (target $\ge 80\%$).
+- **73 Automated Backend Tests** with **83.2% statement coverage** across 4,345 statements (CI gate $\ge 80\%$).
 - **Deterministic Zero-Hallucination Guardrails** validating refusal responses and citation accuracy.
 - **Playwright Browser E2E Suite** testing multi-paper PDF ingestion and cross-paper synthesis with automated WebM video recording.
 
